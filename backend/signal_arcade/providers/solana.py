@@ -18,7 +18,10 @@ from typing import Any
 import websockets
 
 from ..models import EventKind, MarketEvent
-from .anchor import AnchorEventDecoder, b58encode
+from .anchor import b58encode
+from .pump import PUMP_AMM_PROGRAM as PUMP_AMM_PROGRAM
+from .pump import PUMP_PROGRAM as PUMP_PROGRAM
+from .pump import PumpDecoder, ReserveRefreshRejected, decode_account
 from .telemetry import ProviderTelemetry, SubscriptionError, failure, record
 
 logger = logging.getLogger(__name__)
@@ -35,8 +38,6 @@ class StreamTimeout(TimeoutError):
         super().__init__("Stream progress timeout")
 
 
-PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
-PUMP_AMM_PROGRAM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 SUPPORTED_PROGRAMS = {PUMP_PROGRAM, PUMP_AMM_PROGRAM}
 PROGRAM_INVOKE = re.compile(r"^Program ([1-9A-HJ-NP-Za-km-z]{30,50}) invoke \[(\d+)]$")
 PROGRAM_EXIT = re.compile(r"^Program ([1-9A-HJ-NP-Za-km-z]{30,50}) (?:success|failed:.*)$")
@@ -51,6 +52,13 @@ EVENT_KINDS = {
     "buyevent": EventKind.TRADE,
     "sellevent": EventKind.TRADE,
     # These update reserves or creator metadata, but are never executable paper ticks.
+    "postcompletebuyevent": EventKind.MARKET,
+    "sweepbondingcurvefeeevent": EventKind.MARKET,
+    "sweeppoolfeeevent": EventKind.MARKET,
+    "adminctoevent": EventKind.MARKET,
+    "adminctopoolevent": EventKind.MARKET,
+    "updatecreatorfeeconfigevent": EventKind.MARKET,
+    "disableevent": EventKind.MARKET,
     "depositevent": EventKind.MARKET,
     "withdrawevent": EventKind.MARKET,
     "boostbuyandburnevent": EventKind.MARKET,
@@ -95,7 +103,8 @@ class SolanaLogProvider:
         self.active_ws_url = ws_url
         self.using_fallback = False
         self.fallback_reason: str | None = None
-        self.decoder = AnchorEventDecoder([idl_dir / "pump.json", idl_dir / "pump_amm.json"])
+        self.decoder = PumpDecoder([idl_dir / "pump.json", idl_dir / "pump_amm.json"])
+        self.decoder.register_events()
         self.connected = False
         self.last_message_at: datetime | None = None
         self.last_notification_at: datetime | None = None
@@ -354,34 +363,40 @@ class SolanaLogProvider:
         logs: list[Any],
     ) -> list[MarketEvent]:
         """Decode only data emitted by the active supported program invocation."""
-        stack: list[str] = []
-        events: list[MarketEvent] = []
+        # A caller can catch a failed inner invocation. Delay decoding and pool
+        # mapping until the stack is complete so rolled-back logs leave no state.
+        stack: list[tuple[str, int]] = []
+        records: list[tuple[int, str, str]] = []
         for index, raw_line in enumerate(logs):
             line = str(raw_line)
             invoked = PROGRAM_INVOKE.match(line)
             if invoked:
                 program, raw_depth = invoked.groups()
-                depth = int(raw_depth)
-                if depth < 1 or depth > 64:
-                    stack.clear()
-                    continue
-                stack[depth - 1 :] = [program]
+                if len(raw_depth) > 2 or int(raw_depth) != len(stack) + 1 or len(stack) >= 64:
+                    return []
+                stack.append((program, len(records)))
                 continue
             exited = PROGRAM_EXIT.match(line)
             if exited:
-                program = exited.group(1)
-                for position in range(len(stack) - 1, -1, -1):
-                    if stack[position] == program:
-                        stack[position:] = []
-                        break
+                if not stack or stack[-1][0] != exited.group(1):
+                    return []
+                _, start = stack.pop()
+                if line != f"Program {exited.group(1)} success":
+                    if not stack:
+                        return []
+                    del records[start:]
                 continue
-            if not stack or stack[-1] not in SUPPORTED_PROGRAMS:
-                continue
-            decoded = self.decoder.decode_log_line(line, stack[-1])
+            if stack and stack[-1][0] in SUPPORTED_PROGRAMS and line.startswith("Program data: "):
+                records.append((index, stack[-1][0], line))
+        if stack:
+            return []
+        events: list[MarketEvent] = []
+        for index, emitter, line in records:
+            decoded = self.decoder.decode_log_line(line, emitter)
             if decoded is None:
                 continue
             program, event_name, payload = decoded
-            if program != stack[-1]:
+            if program != emitter:
                 continue
             kind = _kind_for_event(event_name)
             if kind is None:
@@ -413,26 +428,20 @@ class SolanaLogProvider:
         return events
 
     def decode_pump_swap_pool(self, raw: bytes) -> dict[str, Any] | None:
-        decoded = self.decoder.decode_account(
-            raw,
-            expected_program=PUMP_AMM_PROGRAM,
-            expected_name="Pool",
-        )
-        if decoded is None:
+        if not isinstance(raw, bytes):
             return None
-        _program, _name, values = decoded
-        return values
+        try:
+            return decode_account(self.decoder, {"raw": raw}, PUMP_AMM_PROGRAM, "Pool")
+        except ReserveRefreshRejected:
+            return None
 
     def decode_pump_bonding_curve(self, raw: bytes) -> dict[str, Any] | None:
-        decoded = self.decoder.decode_account(
-            raw,
-            expected_program=PUMP_PROGRAM,
-            expected_name="BondingCurve",
-        )
-        if decoded is None:
+        if not isinstance(raw, bytes):
             return None
-        _program, _name, values = decoded
-        return values
+        try:
+            return decode_account(self.decoder, {"raw": raw}, PUMP_PROGRAM, "BondingCurve")
+        except ReserveRefreshRejected:
+            return None
 
     @staticmethod
     def decode_token_account(raw: bytes) -> dict[str, Any] | None:

@@ -401,3 +401,26 @@ def test_regular_collector_rechecks_after_waiting(engine, clock, monkeypatch, ch
     asyncio.run(exercise())
     assert engine.diagnostics.sequence == int(change in {"collected", "idle_lag"})
     assert engine.diagnostics.total_dropped == 0
+
+
+@pytest.mark.parametrize("clock", [9.002, 38.009, 300.298341847], indirect=True)
+@pytest.mark.parametrize(
+    "age,within", [(54.999999, False), (55, True), (90, True), (90.000001, False)]
+)
+def test_fractional_origin_uses_absolute_deadlines(engine, clock, age, within):
+    recorder = engine.diagnostics
+    recorder.sequence = 1
+    clock[0] += age
+    assert recorder.publication_needs_collection(9) is within
+    recorder.collect(pipeline={}, context={}, gauges={}, skills=[])
+    flags = json.loads(recorder.queue[-1])["flags"]
+    assert ("partial_interval" in flags) == (age < 55)
+    assert ("recording_gap" in flags) == (age > 90)
+
+
+def test_over_capacity_publication_cannot_look_complete(engine, clock, monkeypatch):
+    publication(engine, clock, monkeypatch, artifacts=8)
+    reports = engine.diagnostics.publications[0][1]
+    assert len(reports) == 7
+    assert all(report["publication"][2] == 9 for report in reports)
+    assert engine.diagnostics.lost_event_categories["proof"] == 2

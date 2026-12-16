@@ -20,6 +20,7 @@ from .config import Settings
 from .database import Database
 from .intelligence.features import TokenState
 from .intelligence.learning import _checkpoint_route_missing_reason
+from .investigation import Investigation
 from .models import (
     RISK_LIMITS,
     AiCriticAssessment,
@@ -27,8 +28,9 @@ from .models import (
     AiDecisionMode,
     Decision,
     DecisionAction,
+    Side,
 )
-from .paper.curve_math import quote_buy, quote_sell
+from .paper.economics import completed_curve, quote_state, trade_budget
 from .providers.http import HttpProviders, ProviderError
 from .redaction import redact_secrets
 from .workers import await_worker, joined_to_thread
@@ -126,6 +128,7 @@ class AiDecisionLab:
         self.database = database
         self.http = http
         self.settings = settings
+        self.investigation: Investigation | None = None
         self.select_model = select_model
         self.configuration_fingerprint = configuration_fingerprint
         self.shadow_can_run = shadow_can_run or (lambda: True)
@@ -484,6 +487,7 @@ class AiDecisionLab:
             "season_id": decision.season_id,
             "season_profile_fingerprint": decision.season_profile_fingerprint,
             "configuration_fingerprint": decision.configuration_fingerprint,
+            "requires_pool": outcome.get("requires_pool", False),
             "token_units": outcome["token_units"],
             "entry_cost_lamports": outcome["entry_cost_lamports"],
             "fee_bps": outcome["fee_bps"],
@@ -557,24 +561,26 @@ class AiDecisionLab:
                         stale_after_seconds=self.settings.stale_market_seconds,
                         require_timestamp=True,
                     )
-                    if route_reason is not None:
+                    if route_reason is not None or (
+                        assessment.requires_pool and state.venue != "pump_swap"
+                    ):
                         # Keep an in-window attempt pending; a later current route may resolve it.
                         continue
                     if assessment.checkpoint_network_fee_lamports is None:
                         raise ValueError("original checkpoint fee context unavailable")
-                    exit_quote = quote_sell(
-                        virtual_token_reserves=state.virtual_token_reserves,
-                        virtual_sol_reserves=state.virtual_quote_reserves,
-                        token_units=assessment.token_units,
-                        fee_bps=(
-                            state.fee_bps
-                            if state.reserve_fee_components is not None
-                            else state.fee_bps or assessment.fee_bps
-                        ),
-                        fee_components=state.reserve_fee_components,
-                        lp_fee_bps=state.reserve_lp_fee_bps,
-                        real_quote_reserves=state.real_quote_reserves,
-                        network_fee_lamports=assessment.checkpoint_network_fee_lamports,
+                    exit_quote = quote_state(
+                        state,
+                        Side.SELL,
+                        assessment.token_units,
+                        state.fee_bps
+                        if state.reserve_fee_components is not None
+                        else state.fee_bps or assessment.fee_bps,
+                        assessment.checkpoint_network_fee_lamports,
+                        now=now,
+                        monitor=self.investigation,
+                        consumer="ai_exit",
+                        stale_after=self.settings.stale_market_seconds,
+                        requires_pool=assessment.requires_pool,
                     )
                     outcome_return = (
                         exit_quote.wallet_sol_lamports - assessment.entry_cost_lamports
@@ -637,6 +643,8 @@ class AiDecisionLab:
         decision: Decision,
         state: TokenState,
     ) -> dict[str, int | datetime] | None:
+        if state.reserve_blocker:
+            return None
         size_sol = decision.planned_order_size_sol or RISK_LIMITS[decision.risk_mode].order_size_sol
         fee_bps = (
             state.fee_bps
@@ -644,19 +652,21 @@ class AiDecisionLab:
             else state.fee_bps or self.settings.pump_fee_bps
         )
         try:
-            entry = quote_buy(
-                virtual_token_reserves=state.virtual_token_reserves,
-                virtual_sol_reserves=state.virtual_quote_reserves,
-                real_token_reserves=state.real_token_reserves,
-                wallet_trade_budget_lamports=max(1, int(size_sol * 1_000_000_000)),
-                fee_bps=fee_bps,
-                network_fee_lamports=(
-                    self.settings.network_fee_lamports + self.settings.priority_fee_lamports
-                ),
+            entry = quote_state(
+                state,
+                Side.BUY,
+                trade_budget(size_sol),
+                fee_bps,
+                self.settings.network_fee_lamports + self.settings.priority_fee_lamports,
+                now=decision.created_at,
+                monitor=self.investigation,
+                consumer="ai_entry",
+                stale_after=self.settings.stale_market_seconds,
             )
         except ValueError:
             return None
         return {
+            "requires_pool": completed_curve(state, entry),
             "token_units": entry.token_units,
             "checkpoint_network_fee_lamports": (
                 self.settings.network_fee_lamports + self.settings.priority_fee_lamports

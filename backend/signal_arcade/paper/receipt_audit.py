@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from typing import Literal
 
+from ..intelligence.features import NATIVE_SOL_MINT, WRAPPED_SOL_MINT
 from ..models import FillReceipt, PaperOrder, Side
-from .curve_math import quote_buy, quote_sell
+from .curve_math import CurveQuote, quote_buy, quote_sell
+from .economics import LEGACY_MODEL, MODEL, Market, Terms
 
 
 def fee_quote_replay_status(
@@ -20,7 +23,56 @@ def fee_quote_replay_status(
     reserve = fill.reserve_snapshot
     if recipe is None or reserve is None or order is None:
         return "unavailable"
-    if type(recipe.get("version")) is not int or recipe["version"] != 1:
+    if type(recipe.get("version")) is not int:
+        return "unavailable"
+    quote: CurveQuote
+    if fill.execution_model_version == MODEL and recipe["version"] == 2:
+        if (
+            reserve.venue != fill.venue
+            or not reserve.slot
+            or reserve.observed_at.tzinfo is None
+            or fill.filled_at.tzinfo is None
+            or reserve.observed_at > fill.filled_at
+            or reserve.real_quote_reserves is None
+            or reserve.quote_mint not in {NATIVE_SOL_MINT, WRAPPED_SOL_MINT}
+            or (reserve.venue == "pump_swap" and reserve.quote_mint != WRAPPED_SOL_MINT)
+            or order.order_id != fill.order_id
+            or order.mint != fill.mint
+            or order.side != fill.side
+            or (
+                order.side == Side.SELL and order.requested_token_units not in (0, fill.token_units)
+            )
+        ):
+            return "invalid_inputs"
+        try:
+            terms = Terms.model_validate(recipe.get("terms"))
+            if terms.total != reserve.fee_bps or (
+                (terms.source == "verified_accounts")
+                != (reserve.source in {"solana-rpc-learning", "solana_rpc:position_watchdog"})
+            ):
+                return "invalid_inputs"
+            market = Market(
+                reserve.venue,
+                reserve.virtual_token_reserves,
+                reserve.virtual_quote_reserves,
+                reserve.real_token_reserves,
+                reserve.real_quote_reserves,
+                terms,
+            )
+            native = (
+                market.buy(order.requested_sol_lamports, fill.network_fee_lamports)
+                if fill.side == Side.BUY
+                else market.sell(fill.token_units, fill.network_fee_lamports)
+            )
+            # Strict JSON also distinguishes booleans and floats from integer amounts.
+            if native.price_impact_fraction != fill.price_impact_fraction or json.dumps(
+                native.recipe(), sort_keys=True
+            ) != json.dumps(recipe, sort_keys=True):
+                return "mismatch"
+        except (ValueError, TypeError, RecursionError):
+            return "invalid_inputs"
+        return _compare(fill, native)
+    if fill.execution_model_version != LEGACY_MODEL or recipe["version"] != 1:
         return "unavailable"
     if (
         set(recipe) != {"version", "rounding", "fee_components", "lp_fee_bps", "source"}
@@ -68,6 +120,10 @@ def fee_quote_replay_status(
             )
     except ValueError:
         return "invalid_inputs"
+    return _compare(fill, quote)
+
+
+def _compare(fill: FillReceipt, quote: CurveQuote) -> Literal["matched", "mismatch"]:
     return (
         "matched"
         if (

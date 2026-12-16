@@ -11,6 +11,17 @@ Compact dashboard projection retains rolling-feature calculations and their cach
 only omits construction of values the dashboard would discard. These are processing optimizations,
 not a change to training populations, trading rules or evidence required for promotion.
 
+## Saving an outcome
+
+Discovery and Policy stage each due checkpoint and its size trials before writing
+the journal. Only an acknowledged save exposes the outcome to fitting, qualification
+and collection totals. Save errors count attempts and can repeat for one outcome.
+The next ordinary observation or expiry pass retries the same row with the original
+clock, route, quote and proceeds. Other horizons still use their own windows.
+A lost acknowledgement can leave a committed row on disk. Repeating the upsert
+uses the original identity. If the process ends before the write commits, only
+durable evidence survives. An expired window cannot be reconstructed from a later price.
+
 ## Checkpoint processing in v1.10.12
 
 A synchronous cached-checkpoint pass may reuse its selected Policy population across mints.
@@ -194,11 +205,33 @@ Diagnostics match the current Baseline and feature schema; diagnostics are never
 
 ### v1.10.5 live-review refinements
 
-Training checks its existing exact-cohort retraining threshold before freezing history. Reduced
+Training checks the relevant cohort before freezing history. Reduced
 fitting inputs omit Discovery sizing trials and prior Challenger evaluation receipts; full Policy
 sizing trials remain, and original stored observations/receipts are untouched. Fitting and
 publication retain their chronological split, context fence, atomic commit and qualification rules.
 Worker diagnostics distinguish skipped jobs from published models and report each processing phase.
+
+#### Independent fitting clocks
+
+The single background trainer can publish Policy candidates while Discovery is waiting
+for rows, an embargo or its retraining interval. Entry and Manipulation use the disjoint
+Discovery split. XGBoost Entry still needs the matching Linear comparison. Sizing uses
+the original Policy size trials at 300 seconds. Fixed Exit needs all resolved horizons
+through the profile review time (300, 600 or 1,200 seconds). Contextual Exit uses the same
+chronological split and fixed reference and still needs enough usable rows at every horizon.
+The final review checkpoint also wakes the trainer, including when it resolves as missing.
+
+After a Policy fit, ten more independent resolutions in that skill's cohort are needed
+for another scheduled fit. The existing artifact metrics map records the latest relevant
+checkpoint observation in Unix microseconds (`policy_through_us`) and the number tied at
+that time (`policy_at_cutoff`). Older artifacts use their creation time. These values
+control scheduling only. A cheap count over retained terminal clocks can rule out work
+before feature selection. It cannot admit proof. The worker rechecks exact cohort
+membership and required clocks. A missing timezone in a required checkpoint prevents
+that skill's fit (`unknown_clock`). Missing outcomes can advance the assessment clock
+and remain in the denominator. They cannot supply a regression target. Candidate publication still
+requires the original context and authority checks, and qualification, tournament and
+activation remain separate decisions.
 
 Skill-card gates describe `testing_candidate` when present, otherwise `latest_candidate`; the API
 names that subject and artifact version. Champion availability, current activation and paired
@@ -216,6 +249,15 @@ last 15 seconds of its existing grace window. Urgent failed attempts still rotat
 batch size and request cadence do not change. Expired horizons are never reopened.
 When a token has eligible checkpoints in both lanes, its single Policy-lane fetch keeps the
 earliest eligible deadline from either lane. Deduplication does not hide an urgent Discovery clock.
+
+Within each urgency band the cache pass prioritises clocks or reserves with five seconds
+or less left, the nominal wait before another heartbeat. Processing can take longer. A
+trajectory requiring a pool keeps its original deadline if only a curve is available.
+It cannot spend a cache turn by itself. A compatible trajectory for the same mint can
+still use the turn. Every selected trajectory quotes at the current pass time using its
+own cost, amount and route contract. No earlier price is carried forward. The provider
+selection order, request budget and disabled refresh default are unchanged.
+
 A bounded 128-entry cache skips identities that cannot form a valid RPC request. A changed route
 identity immediately becomes eligible again; missing tokens are removed and old entries evicted.
 This cache affects only RPC selection, not cached fresh checkpoints, evidence enrollment, outcome
@@ -474,6 +516,14 @@ older observations and models remain readable and auditable but cannot be mixed 
 forward cohort as if those fields, continuity and strict per-mint causal ordering guarantees had
 existed at the time. An impossible legacy execution is likewise retained for audit but cannot
 become qualification evidence.
+
+The [execution model](PAPER_EXECUTION.md#price-and-rounding) also participates in the
+configuration fingerprint. A new economic contract starts a separate forward cohort.
+Retained observations, training artifacts and Champion history remain inspectable.
+Old entry units, costs, checkpoint charges and locked season profiles are preserved.
+Pending observations stay in their original cohort. A Champion from a different
+contract cannot exercise current authority. Participation consent alone cannot qualify
+its successor. Keep the resulting gap in comparable evidence visible.
 
 The five-minute net return remains the Entry skill's training target. The five horizons also
 form conservative hold-timing comparisons against the exact normal review for each mode: 5 minutes
@@ -1086,6 +1136,58 @@ profile and active versions, after the latest activation and artifact creation. 
 results from an old reign, different composition or pre-activation evidence. Pending observations
 and opportunities blocked by an earlier veto are reported separately. Counts are for this retained
 comparison window, not lifetime activity.
+
+### Reading the evidence
+
+For any coverage figure use **usable / resolved** in the stated population. Removing only
+stale routes leaves other exclusions in the numerator. In particular, Discovery, actionable
+Policy entries, usable checkpoint pairs and actual paper trades have different denominators.
+
+- **Fit.** Linear Entry and Manipulation use eligible chronological Discovery data with
+  separate actionable Policy validation. Nonlinear Entry additionally needs enough training
+  rows and must earn its complexity against the paired Linear fit. Sizing and fixed Exit
+  have independent Policy clocks. Contextual Exit uses the same split as its fixed reference
+  and needs usable targets for every candidate review. A fit skipped for insufficient
+  evidence says nothing about predictive quality.
+- **Qualification.** Expand the named candidate's checks in Learning. Compare full-precision
+  server verdicts, including current coverage and freshness, with the original saved gates.
+  Entry compares the top return to the Baseline top return plus the required uplift.
+  Historical fits without those operands can be ambiguous near equality. A Coach handoff
+  retains its own research gates. An unavailable check does not imply a failed fit.
+- **Contest.** The first qualifying selection can found a lineage. A replacement needs new
+  common-forward evidence against the incumbent, sufficient coverage, a positive conservative
+  difference, limited harm and a guard against additional vetoes of winners. A defence or
+  inconclusive battle is a separate outcome. The currently tested generation can differ from
+  both the latest fit and the reigning Champion.
+- **Authority.** Permission, current context, dependency versions, activation proof and
+  health govern participation. Changing an upstream role can invalidate downstream support.
+  Suspension retains the crown. Eligible recovery uses a fixed fresh cohort. Restoration
+  checks the artifact itself against the current contract and respects withheld permission
+  and disabled versions. None of the impact statistics grants authority.
+- **Attribution.** Assessment starts strictly after the latest applicable join, creation
+  and recorded evidence boundaries. The decision, entry clock, receipt and active line-up
+  must agree. Late checkpoints, contradictory routes, identities or proceeds cannot earn
+  credit. The Baseline scorecard and Champion comparisons use the original positive
+  cost, units, entry and exit route identifiers, fresh reserve clocks, exit source
+  and fee-inclusive proceeds under the applicable evidence version. Zero proceeds
+  represent a full loss. Missing proof stays in the resolved denominator as unknown.
+  Optional ages and account snapshots must agree when supplied. A snapshot is
+  unnecessary for an event quote. At each horizon a size trial must match the
+  original route, time and 1× reference. Execution totals use account-currency amounts.
+  Training still uses bounded labels. A label alone cannot establish an economic
+  return. An exceptional winner can dominate an average and widen its interval.
+
+The expanded view separates vetoed winners and avoided losses, accepted outcomes, unfamiliar
+fallbacks and unknowns. Size exposure totals are hypothetical changes on paired entries.
+They cannot be summed into bankroll growth. Earlier and recent groups split the selected
+window in decision order before dropping missing pairs. The recent group gets the smaller
+half on odd counts. Entry venues offer another view of the same rows. Avoid adding the
+groups, skills or repeated snapshots. A venue is only a proxy for market conditions.
+These slices have no separate significance tests. Overlapping market shocks, repeated
+inspection, survivorship of the current line-up and unequal outcome availability can
+all bias an apparent advantage. Results from retired line-ups require contemporaneous
+evidence. The [investigation guide](INVESTIGATION.md#reconcile-the-paper-account) describes
+the separate paper-account measurements.
 
 An observed-advantage/disadvantage label needs 30 usable pairs, 70% coverage and an approximate
 95% paired-mean interval wholly above/below zero. Otherwise the panel says collecting or no clear

@@ -9,15 +9,22 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from statistics import fmean, median
+from time import perf_counter_ns
 from typing import Any, Literal, cast
 
 from ..battle_replay import freeze_replay, record_replay, start_replay
 from ..config import Settings
 from ..database import Database
+from ..investigation import Investigation
 from ..models import (
+    CHECKPOINT_GRACE_SECONDS as CHECKPOINT_GRACE_SECONDS,
+)
+from ..models import (
+    LEARNING_EVIDENCE_SCHEMA_VERSION,
     RISK_LIMITS,
     ChallengerChampionEvent,
     ChallengerEvaluationReceipt,
@@ -42,14 +49,15 @@ from ..models import (
     MarketIntegrityState,
     Position,
     RiskMode,
+    Side,
     StatisticalModelFamily,
 )
-from ..paper.curve_math import quote_buy, quote_sell
+from ..paper.economics import completed_curve, quote_state, trade_budget
 from ..season_strategy import champion_codename as _challenger_codename
 from ..strategy import BASELINE_VERSION, LEARNABLE_BASELINE_VERSIONS
 from ..work_timing import timed_work
 from . import coverage_policy, exit_context
-from .champion_impact import build_impact
+from .champion_impact import build_impact, economic_return
 from .collection_diagnostics import CollectionDiagnostics, CollectionTargets
 from .coverage import coverage_breakdown, fitted_coverage_metrics, freeze_quote_failures
 from .features import NATIVE_SOL_MINT, WRAPPED_SOL_MINT, TokenState
@@ -79,8 +87,8 @@ from .training_job import (
 
 PRIMARY_HORIZON_SECONDS = 300
 LEARNING_HORIZONS_SECONDS = (60, PRIMARY_HORIZON_SECONDS, 600, 900, 1_200)
-CHECKPOINT_GRACE_SECONDS = 90
 CHECKPOINT_URGENT_SECONDS = 15
+HEARTBEAT_SECONDS = 5
 MINIMUM_TRAINING_SAMPLES = 80
 MINIMUM_FIT_SAMPLES = 40
 MINIMUM_VALIDATION_SAMPLES = 20
@@ -115,7 +123,6 @@ CHALLENGER_SKILL_SCHEMA_VERSION = "challenger-skill-v2"
 # v5 begins a clean authority cohort after per-mint causal ordering became a hard runtime
 # invariant. Earlier evidence stays readable but cannot qualify a policy under stronger timing.
 FEATURE_SCHEMA_VERSION = "challenger-features-v5"
-LEARNING_EVIDENCE_SCHEMA_VERSION = "learning-evidence-v2"
 LINEAR_IMPLEMENTATION_VERSION = "native-ridge-v1"
 ENTRY_VALIDATION_VERSION = "entry-top-group-v2"
 LINEAR_RECIPE_VERSION = "linear-v1"
@@ -466,6 +473,10 @@ def _checkpoint_route_missing_reason(
 ) -> str | None:
     """Return a stable diagnostic when a cached state cannot support an executable exit quote."""
 
+    if state.swap_blocked(Side.SELL):
+        return "pool_sells_disabled"
+    if state.reserve_blocker:
+        return state.reserve_blocker
     if state.virtual_token_reserves <= 0 or state.virtual_quote_reserves <= 0:
         return "route_reserves_unavailable"
     if state.complete and state.venue == "pump_curve":
@@ -489,9 +500,12 @@ def _expired_checkpoint_reason(
     now: datetime,
     *,
     stale_after_seconds: int,
+    requires_pool: bool = False,
 ) -> str:
     if state is None:
         return "tracked_route_state_unavailable"
+    if requires_pool and state.venue != "pump_swap":
+        return "migration_route_unconfirmed"
     return (
         _checkpoint_route_missing_reason(
             state,
@@ -532,8 +546,43 @@ def _failed_quote_checkpoint(
     )
 
 
+@dataclass(slots=True)
+class _PolicyInterval:
+    """One readiness pass. Count new clocks and additional ties at a saved boundary."""
+
+    needed: int
+    cutoff: datetime | None = None
+    tied: int = 0
+
+    def observe(self, at: datetime) -> bool:
+        if self.cutoff is None:
+            self.needed -= 1
+        elif at.tzinfo is None or at < self.cutoff:
+            return False
+        elif at == self.cutoff:
+            self.tied += 1
+        else:
+            self.needed -= 1
+        return self.needed <= max(0, self.tied)
+
+
+_Trajectory = LearningObservation | LearningEvidenceEpisode
+
+
+@dataclass(slots=True)
+class _OutcomeBatch:
+    changed: int = 0
+    completed: bool = False
+    cohorts: set[tuple[RiskMode, str | None]] = field(default_factory=set)
+    failure: Exception | None = None
+
+
 class LearningEngine:
     """Local, versioned challenger trained only on forward live-paper outcomes."""
+
+    monitor: Investigation | None = None
+    fit_result: str = "unknown"
+    _discovery_due: bool = True
 
     def __init__(
         self,
@@ -571,6 +620,8 @@ class LearningEngine:
         self._training_requests: dict[tuple[RiskMode, str | None], datetime] = {}
         self._checkpoint_served: dict[str, dict[str, int]] = {"cache": {}, "rpc": {}}
         self.collection_diagnostics = CollectionDiagnostics()
+        # At most one private draft per affected pending row. No price lookup on retry.
+        self._unsaved: dict[str, _Trajectory] = {}
         self._checkpoint_turn: dict[str, int] = {"cache": 0, "rpc": 0}
         self._training_active: tuple[RiskMode, str | None] | None = None
         self._training_last_started_at: datetime | None = None
@@ -689,8 +740,9 @@ class LearningEngine:
         except ValueError:
             self.mode = LearningMode.SHADOW
             database.set_setting("learning_mode", self.mode.value)
-        self.consent_granted = bool(
+        self.consent_granted = (
             database.get_setting("challenger_consent_granted", self.mode == LearningMode.ACTIVE)
+            is True
         )
         # New permission is explicit; an older consent or a saved crown never enables it.
         self.auto_participation = (
@@ -740,7 +792,7 @@ class LearningEngine:
             ),
             None,
         )
-        if self.mode != LearningMode.ACTIVE:
+        if self.mode != LearningMode.ACTIVE or not self.consent_granted:
             self.active_model = None
         if self.auto_participation and self.active_model is not None:
             self.active_model = None
@@ -912,8 +964,18 @@ class LearningEngine:
     def _skill_eligible(self, artifact: ChallengerSkillArtifact) -> bool:
         return bool(
             self.coverage_policy_error is None
+            and artifact.version not in self.disabled_model_versions
             and _skill_qualified(artifact)
             and coverage_policy.meets_current(artifact, self.coverage_policy.fraction)
+        )
+
+    def _matches_skill_context(self, artifact: ChallengerSkillArtifact) -> bool:
+        """A current state key cannot vouch for a mismatched historical artifact."""
+        return (
+            artifact.risk_mode == self.current_risk_mode
+            and artifact.configuration_fingerprint == self.configuration_fingerprint()
+            and artifact.baseline_version == self.baseline_version()
+            and artifact.feature_schema_version == FEATURE_SCHEMA_VERSION
         )
 
     def _support_coverage_minimum(
@@ -1143,6 +1205,130 @@ class LearningEngine:
             ),
         )
 
+    def _policy_interval(
+        self,
+        skill: ChallengerSkill,
+        mode: RiskMode,
+        configuration: str | None,
+    ) -> _PolicyInterval:
+        sizing = skill == ChallengerSkill.SIZING
+        baseline = self.baseline_version()
+        prior = max(
+            (
+                a
+                for a in self.skill_artifacts.values()
+                if a.skill == skill
+                and a.risk_mode == mode
+                and a.configuration_fingerprint == configuration
+                and a.baseline_version == baseline
+                and a.feature_schema_version == FEATURE_SCHEMA_VERSION
+                and a.schema_version == CHALLENGER_SKILL_SCHEMA_VERSION
+                and a.recipe_version == (LINEAR_RECIPE_VERSION if sizing else "exit-horizon-v1")
+                and not a.dependency_versions
+            ),
+            key=lambda a: a.created_at,
+            default=None,
+        )
+        if prior is None:
+            minimum = MINIMUM_FIT_SAMPLES if sizing else HOLD_TIMING_MINIMUM_SAMPLES
+            return _PolicyInterval(minimum)
+        saved = prior.metrics.get("policy_through_us")
+        # Earlier artifacts predate independent scheduling.
+        cutoff = (
+            datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=saved)
+            if isinstance(saved, int)
+            else prior.created_at
+        )
+        tied = -int(prior.metrics.get("policy_at_cutoff") or 0)
+        return _PolicyInterval(RETRAIN_SAMPLE_INTERVAL, cutoff, tied)
+
+    def _policy_progress(
+        self,
+        skill: ChallengerSkill,
+        rows: list[LearningEvidenceEpisode],
+        mode: RiskMode,
+        configuration: str | None,
+        *,
+        respect_interval: bool = True,
+    ) -> dict[str, int] | None:
+        """Gate repeated fits by newly resolved Policy clocks, including missing outcomes.
+
+        Snapshot the latest resolution and its multiplicity. A heartbeat can mature
+        many trajectories together. Using publication time would lose resolutions
+        arriving while the worker was fitting. These metrics never grant authority.
+        """
+        sizing = skill == ChallengerSkill.SIZING
+        horizon = PRIMARY_HORIZON_SECONDS if sizing else RISK_LIMITS[mode].max_hold_seconds
+        keys = (
+            (str(horizon),)
+            if sizing
+            else tuple(str(h) for h in LEARNING_HORIZONS_SECONDS if h <= horizon)
+        )
+        resolved = []
+        for row in rows:
+            if not all(key in row.checkpoints for key in keys):
+                continue
+            # An ambiguous earlier checkpoint can invalidate Exit's embargo
+            # without changing the independent primary clock used by Sizing.
+            if any(row.checkpoints[key].observed_at.utcoffset() is None for key in keys):
+                self._skill_skip(skill.value, "unknown_clock")
+                return None
+            resolved.append(row.checkpoints[keys[-1]].observed_at)
+        if len(resolved) < (MINIMUM_FIT_SAMPLES if sizing else HOLD_TIMING_MINIMUM_SAMPLES):
+            return None
+        if respect_interval:
+            interval = self._policy_interval(skill, mode, configuration)
+            if not any(interval.observe(at) for at in resolved):
+                return None
+        through = max(resolved)
+        return {
+            "policy_through_us": (through - datetime(1970, 1, 1, tzinfo=UTC))
+            // timedelta(microseconds=1),
+            "policy_at_cutoff": resolved.count(through),
+        }
+
+    def _policy_work_due(self, mode: RiskMode, configuration: str | None) -> bool:
+        if (
+            not configuration
+            or mode != self.current_risk_mode
+            or configuration != self.configuration_fingerprint()
+            or len(self.evidence_episodes) < HOLD_TIMING_MINIMUM_SAMPLES
+        ):
+            return False
+        # Reject unchanged work before scanning features, sorting or copying the
+        # retained population under the market lock. All terminal clocks form an
+        # upper bound only. Recheck exact membership and every horizon below.
+        primary, exit_key = str(PRIMARY_HORIZON_SECONDS), str(RISK_LIMITS[mode].max_hold_seconds)
+        sizing = self._policy_interval(ChallengerSkill.SIZING, mode, configuration)
+        timing = self._policy_interval(ChallengerSkill.EXIT, mode, configuration)
+        enough = len(self.evidence_episodes) >= MINIMUM_TRAINING_SAMPLES
+        for episode in self.evidence_episodes.values():
+            checkpoints = episode.checkpoints
+            if (
+                enough
+                and (point := checkpoints.get(primary)) is not None
+                and sizing.observe(point.observed_at)
+            ):
+                break
+            if (point := checkpoints.get(exit_key)) is not None and timing.observe(
+                point.observed_at
+            ):
+                break
+        else:
+            return False
+        rows = self._policy_evidence(
+            mode=mode,
+            configuration_fingerprint=configuration,
+            baseline_version=self.baseline_version(),
+        )
+        return any(
+            len(rows) >= minimum and self._policy_progress(skill, rows, mode, configuration)
+            for skill, minimum in (
+                (ChallengerSkill.SIZING, MINIMUM_TRAINING_SAMPLES),
+                (ChallengerSkill.EXIT, HOLD_TIMING_MINIMUM_SAMPLES),
+            )
+        )
+
     def prepare_next_training(self, runtime_context: tuple[Any, ...] = ()) -> TrainingJob | None:
         """Snapshot under the caller's event boundary; only fitting runs concurrently."""
         preparation_started = time.monotonic()
@@ -1156,14 +1342,27 @@ class LearningEngine:
             self._training_last_error = None
         try:
             latest = self._latest_model_for_context(*key)
-            if (
-                latest is not None
-                and self._new_outcomes_since_model(latest) < RETRAIN_SAMPLE_INTERVAL
-            ):
-                # Check the same readiness condition before serializing/rebuilding retained
-                # history. A new request arriving during this check stays in the queue. Safety
-                # and tournament observation still advance on their normal outcome boundary.
+            discovery_due = (
+                latest is None or self._new_outcomes_since_model(latest) >= RETRAIN_SAMPLE_INTERVAL
+            )
+            if latest is None and self.skill_artifacts:
+                # A Policy-only installation can have artifacts but no Discovery
+                # model. Use an upper bound here. Full eligibility stays on the worker.
+                discovery_due = (
+                    sum(
+                        1
+                        for row in self.observations.values()
+                        if (row.risk_mode, row.configuration_fingerprint) == key
+                        and str(PRIMARY_HORIZON_SECONDS) in row.checkpoints
+                        and _policy_identity_key(row) not in self._policy_identities
+                    )
+                    >= MINIMUM_TRAINING_SAMPLES
+                )
+            if not discovery_due and not self._policy_work_due(*key):
+                # New requests arriving during this check stay in the queue.
                 with self._training_request_lock:
+                    if self.monitor is not None:
+                        self.monitor.count("training.readiness_interval")
                     self._training_skipped += 1
                     self._training_active = None
                     self._training_last_completed_at = datetime.now(UTC)
@@ -1173,11 +1372,18 @@ class LearningEngine:
                     }
                 return None
             workspace = copy.copy(self)
-            requested_observations = [
-                item
-                for item in self.observations.values()
-                if (item.risk_mode, item.configuration_fingerprint) == key
-            ]
+            workspace.monitor = None
+            workspace._discovery_due = discovery_due
+            workspace.fit_result = "unknown"
+            requested_observations = (
+                [
+                    item
+                    for item in self.observations.values()
+                    if (item.risk_mode, item.configuration_fingerprint) == key
+                ]
+                if discovery_due
+                else []
+            )
             workspace._coverage_quote_failures = freeze_quote_failures(requested_observations)
             # Serialize while the event boundary owns the inputs. Reconstructing thousands of
             # nested Pydantic objects belongs to the fitting thread, not the market lock.
@@ -1269,11 +1475,16 @@ class LearningEngine:
 
     def training_job_stale(self, job: TrainingJob, runtime_context: tuple[Any, ...]) -> bool:
         """The same validity fence applies before and after a deferred publication."""
-        return bool(
-            job.authority_context != self._training_authority_context()
-            or job.runtime_context != runtime_context
-            or time.monotonic() - job.started_monotonic > 120
-        )
+        # Keep the original short-circuit order. Record only the first failed fence.
+        if job.authority_context != self._training_authority_context():
+            job.discard_reason = "authority_changed"
+        elif job.runtime_context != runtime_context:
+            job.discard_reason = "runtime_changed"
+        elif time.monotonic() - job.started_monotonic > 120:
+            job.discard_reason = "age_limit"
+        else:
+            return False
+        return True
 
     def release_unpublished_training_job(self, job: TrainingJob) -> None:
         """Release a cancelled owner's private workspace without losing its pending request."""
@@ -1295,6 +1506,8 @@ class LearningEngine:
             if error is not None:
                 raise error
             if self.training_job_stale(job, runtime_context):
+                if self.monitor is not None:
+                    self.monitor.count("training.stale." + job.discard_reason)
                 self._training_discarded += 1
                 self.request_current_training()
                 return False
@@ -1303,6 +1516,10 @@ class LearningEngine:
             if not output.models and not output.artifacts:
                 # A changed eligibility window can still yield no fit. Do not take writer locks
                 # to prune unchanged history or count a no-op as a newly trained model.
+                if self.monitor is not None:
+                    self.monitor.count(
+                        "training.skip." + getattr(job.workspace, "fit_result", "unknown")
+                    )
                 self._training_skipped += 1
                 self._training_runs += 1
                 return True
@@ -1325,6 +1542,10 @@ class LearningEngine:
                     publication._register_skill_artifact(
                         artifact, cohort_key, payload=payload, defer_tournament=True
                     )
+            if self.monitor is not None:
+                self.monitor.count("training.committed")
+                self.monitor.count("training.models", len(output.models))
+                self.monitor.count("training.artifacts", len(output.artifacts))
             # Even dashboard readers see only committed candidate state. The event boundary
             # protects decisions while the successfully enrolled records become visible here.
             self.models = publication.models
@@ -1343,6 +1564,11 @@ class LearningEngine:
         except Exception as exc:
             with self._training_request_lock:
                 self._training_requests.setdefault(job.key, job.requested_at)
+                if self.monitor is not None:
+                    self.monitor.count(
+                        "training.fit_error" if error is not None else "training.publication_error"
+                    )
+                    self.monitor.count("training.requeued")
                 self._training_last_error = f"{type(exc).__name__}: {exc}"
             raise
         finally:
@@ -1508,7 +1734,9 @@ class LearningEngine:
             return False
         if decision.action not in {DecisionAction.ENTER, DecisionAction.PASS}:
             return False
-        if STRUCTURAL_FLAGS.intersection(decision.feature_snapshot.hard_flags):
+        if state.reserve_blocker or STRUCTURAL_FLAGS.intersection(
+            decision.feature_snapshot.hard_flags
+        ):
             return False
         features = decision.feature_snapshot
         if (
@@ -1524,15 +1752,16 @@ class LearningEngine:
             else state.fee_bps or self.settings.pump_fee_bps
         )
         try:
-            entry = quote_buy(
-                virtual_token_reserves=state.virtual_token_reserves,
-                virtual_sol_reserves=state.virtual_quote_reserves,
-                real_token_reserves=state.real_token_reserves,
-                wallet_trade_budget_lamports=max(1, int(size_sol * 1_000_000_000)),
-                fee_bps=fee_bps,
-                network_fee_lamports=(
-                    self.settings.network_fee_lamports + self.settings.priority_fee_lamports
-                ),
+            entry = quote_state(
+                state,
+                Side.BUY,
+                trade_budget(size_sol),
+                fee_bps,
+                self.settings.network_fee_lamports + self.settings.priority_fee_lamports,
+                now=decision.created_at,
+                monitor=self.monitor,
+                consumer="entry",
+                stale_after=self.settings.stale_market_seconds,
             )
         except ValueError:
             return False
@@ -1547,6 +1776,7 @@ class LearningEngine:
             fee_bps=fee_bps,
             risk_mode=decision.risk_mode,
             baseline_entry=entry,
+            entry_time=decision.created_at,
         )
         evaluation_model = (
             self.active_model
@@ -1596,6 +1826,7 @@ class LearningEngine:
             baseline_edge_index=decision.score.net_edge_index,
             baseline_composite=decision.score.composite,
             features=feature_vector,
+            requires_pool=completed_curve(state, entry),
             token_units=entry.token_units,
             entry_cost_lamports=entry.wallet_sol_lamports,
             entry_price_impact_fraction=entry.price_impact_fraction,
@@ -1664,13 +1895,14 @@ class LearningEngine:
                 size_trials={
                     key: trial.model_copy(deep=True) for key, trial in size_trials.items()
                 },
+                requires_pool=completed_curve(state, entry),
                 token_units=entry.token_units,
                 entry_cost_lamports=entry.wallet_sol_lamports,
                 entry_price_impact_fraction=entry.price_impact_fraction,
                 fee_bps=fee_bps,
                 venue=state.venue,
                 quote_mint=state.quote_mint,
-                entry_route_event_id=state.last_event_id,
+                entry_route_event_id=state.last_reserve_event_id or state.last_event_id,
                 entry_reserve_observed_at=state.last_reserve_at or state.last_event_at,
             )
             identity_key = _policy_identity_key(episode)
@@ -1685,29 +1917,33 @@ class LearningEngine:
             ):
                 # Preserve the later journal entry, but a pruned original owns this identity.
                 episode.qualification_eligible = False
+            self.database.save_learning_evidence_episode(
+                episode, activity_decision=decision, activity_quote=state.quote_mint
+            )
             self.evidence_episodes[episode.episode_id] = episode
             self._evidence_episode_ids_by_mint.setdefault(episode.mint, []).append(
                 episode.episode_id
-            )
-            self.database.save_learning_evidence_episode(
-                episode, activity_decision=decision, activity_quote=state.quote_mint
             )
             if (identity := _policy_identity(episode)) is not None:
                 self.database.remember_policy_identities([identity])
                 self._policy_identities.update(self.database.policy_identities({identity[0]}))
             self._enroll_skill_recovery(episode)
             self.collection_diagnostics.enrolled("policy", episode.episode_id)
+            if self.monitor is not None:
+                self.monitor.count("enrolled.policy")
             created = True
         if not discovery_exists:
             self._invalidate_policy_selection()
             key = _policy_identity_key(observation)
             if key not in self._policy_identities:
                 self._policy_identities.update(self.database.policy_identities({key}))
-            self.observations[state.mint] = observation
             self.database.save_learning_observation(
                 observation, activity_decision=decision, activity_quote=state.quote_mint
             )
+            self.observations[state.mint] = observation
             self.collection_diagnostics.enrolled("discovery", observation.observation_id)
+            if self.monitor is not None:
+                self.monitor.count("enrolled.discovery")
             created = True
         return created
 
@@ -1719,23 +1955,27 @@ class LearningEngine:
         fee_bps: int,
         risk_mode: RiskMode,
         baseline_entry: Any,
+        entry_time: datetime,
     ) -> dict[str, ChallengerSizeTrial]:
         trials: dict[str, ChallengerSizeTrial] = {}
         network_fee = self.settings.network_fee_lamports + self.settings.priority_fee_lamports
         for multiplier in SIZING_MULTIPLIERS:
             key = _size_trial_key(multiplier)
-            budget = max(1, int(base_size_sol * multiplier * 1_000_000_000))
+            budget = trade_budget(base_size_sol, multiplier)
             try:
                 quote = (
                     baseline_entry
                     if multiplier == 1.0
-                    else quote_buy(
-                        virtual_token_reserves=state.virtual_token_reserves,
-                        virtual_sol_reserves=state.virtual_quote_reserves,
-                        real_token_reserves=state.real_token_reserves,
-                        wallet_trade_budget_lamports=budget,
-                        fee_bps=fee_bps,
-                        network_fee_lamports=network_fee,
+                    else quote_state(
+                        state,
+                        Side.BUY,
+                        budget,
+                        fee_bps,
+                        network_fee,
+                        now=entry_time,
+                        monitor=self.monitor,
+                        consumer="size",
+                        stale_after=self.settings.stale_market_seconds,
                     )
                 )
                 eligible = bool(
@@ -1744,6 +1984,7 @@ class LearningEngine:
                 trials[key] = ChallengerSizeTrial(
                     multiplier=multiplier,
                     budget_lamports=budget,
+                    requires_pool=completed_curve(state, quote),
                     token_units=quote.token_units,
                     entry_cost_lamports=quote.wallet_sol_lamports,
                     entry_price_impact_fraction=quote.price_impact_fraction,
@@ -1766,6 +2007,36 @@ class LearningEngine:
                 episode.order_id = order_id
                 return
 
+    def _save_outcomes(
+        self,
+        item: LearningObservation | LearningEvidenceEpisode,
+        horizons: list[int],
+        state: TokenState | None,
+    ) -> None:
+        # A collection attempt is not a storage acknowledgement. Keep the
+        # original exception and let the existing owner handle recovery.
+        started = perf_counter_ns()
+        failure = None
+        try:
+            if isinstance(item, LearningObservation):
+                self.database.save_learning_observation(item)
+            else:
+                self.database.save_learning_evidence_episode(item)
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            if self.monitor is not None:
+                self.monitor.resolved(
+                    "discovery" if isinstance(item, LearningObservation) else "policy",
+                    item,
+                    horizons,
+                    state,
+                    CHECKPOINT_GRACE_SECONDS,
+                    perf_counter_ns() - started,
+                    failure,
+                )
+
     def _checkpoint_network_fee(self, item: LearningObservation | LearningEvidenceEpisode) -> int:
         if item.checkpoint_network_fee_lamports is not None:
             return item.checkpoint_network_fee_lamports
@@ -1784,136 +2055,10 @@ class LearningEngine:
     ) -> int:
         if not live:
             return 0
-        policy_changed, policy_primary_cohorts, policy_completed = self._observe_policy_episodes(
-            state,
-            now,
-            cached=cached,
-        )
-        observation = self.observations.get(state.mint)
-        if observation is None or observation.status != LearningObservationStatus.PENDING:
-            self._advance_primary_outcomes(
-                policy_primary_cohorts,
-                outcomes_changed=bool(policy_changed),
-            )
-            if policy_completed:
-                self._prune_complete_history()
-            return policy_changed
-        age = max(0.0, (now - observation.created_at).total_seconds())
-        changed = 0
-        primary_checkpoint_changed = False
-        primary_became_available = False
-        route_missing = _checkpoint_route_missing_reason(
-            state,
-            now,
-            stale_after_seconds=self.settings.stale_market_seconds,
-            require_timestamp=cached,
-        )
-        for horizon in LEARNING_HORIZONS_SECONDS:
-            key = str(horizon)
-            if key in observation.checkpoints or age < horizon:
-                continue
-            observation.checkpoint_attempts[key] = observation.checkpoint_attempts.get(key, 0) + 1
-            if age > horizon + CHECKPOINT_GRACE_SECONDS:
-                missing_reason = route_missing or "checkpoint_window_elapsed"
-                observation.checkpoints[key] = LearningCheckpoint(
-                    horizon_seconds=horizon,
-                    observed_at=now,
-                    missing_reason=missing_reason,
-                )
-                self._mark_size_trials_missing(observation, horizon, now, missing_reason)
-            elif route_missing is not None:
-                # A later heartbeat inside the grace window may have a fresh route. Do not freeze
-                # a missing outcome early and do not invent a value from stale reserves.
-                continue
-            else:
-                try:
-                    exit_quote = quote_sell(
-                        virtual_token_reserves=state.virtual_token_reserves,
-                        virtual_sol_reserves=state.virtual_quote_reserves,
-                        token_units=observation.token_units,
-                        fee_bps=(
-                            state.fee_bps
-                            if state.reserve_fee_components is not None
-                            else state.fee_bps or observation.fee_bps
-                        ),
-                        fee_components=state.reserve_fee_components,
-                        lp_fee_bps=state.reserve_lp_fee_bps,
-                        network_fee_lamports=self._checkpoint_network_fee(observation),
-                        real_quote_reserves=state.real_quote_reserves,
-                    )
-                    net_return = (
-                        exit_quote.wallet_sol_lamports - observation.entry_cost_lamports
-                    ) / observation.entry_cost_lamports
-                    observation.checkpoints[key] = LearningCheckpoint(
-                        horizon_seconds=horizon,
-                        observed_at=now,
-                        net_return=max(-1.0, min(10.0, net_return)),
-                        exit_value_lamports=exit_quote.wallet_sol_lamports,
-                        route_snapshot=state.reserve_audit,
-                        route_source=state.reserve_source or state.venue,
-                        route_event_id=state.last_reserve_event_id or state.last_event_id,
-                        reserve_observed_at=state.last_reserve_at or state.last_event_at or now,
-                        reserve_age_seconds=max(
-                            0.0,
-                            (
-                                now - (state.last_reserve_at or state.last_event_at or now)
-                            ).total_seconds(),
-                        ),
-                    )
-                    primary_became_available = horizon == PRIMARY_HORIZON_SECONDS
-                except ValueError as exc:
-                    observation.checkpoints[key] = _failed_quote_checkpoint(
-                        state,
-                        now,
-                        horizon,
-                        exc,
-                    )
-                self._observe_size_checkpoint(observation, state, horizon, now)
-            primary_checkpoint_changed = (
-                primary_checkpoint_changed or horizon == PRIMARY_HORIZON_SECONDS
-            )
-            changed += 1
-            self.collection_diagnostics.record(
-                "discovery",
-                horizon,
-                "expired"
-                if age > horizon + CHECKPOINT_GRACE_SECONDS
-                else "usable"
-                if observation.checkpoints[key].net_return is not None
-                else "unavailable",
-                trajectory_id=observation.observation_id,
-            )
-        if len(observation.checkpoints) == len(LEARNING_HORIZONS_SECONDS):
-            observation.status = LearningObservationStatus.COMPLETE
-        if changed:
-            self.database.save_learning_observation(observation)
-            self._invalidate_timing_validation()
-        primary_cohorts = set(policy_primary_cohorts)
-        if primary_checkpoint_changed:
-            if primary_became_available:
-                self._record_usable_outcome(observation)
-            primary_cohorts.add((observation.risk_mode, observation.configuration_fingerprint))
-        self._advance_primary_outcomes(
-            primary_cohorts,
-            outcomes_changed=bool(changed or policy_changed),
-        )
-        if observation.status == LearningObservationStatus.COMPLETE or policy_completed:
-            self._prune_complete_history()
-        return changed + policy_changed
-
-    def _observe_policy_episodes(
-        self,
-        state: TokenState,
-        now: datetime,
-        *,
-        cached: bool,
-    ) -> tuple[int, set[tuple[RiskMode, str | None]], bool]:
-        """Advance every due policy trajectory using the same executable route contract."""
-
-        changed = 0
-        primary_cohorts: set[tuple[RiskMode, str | None]] = set()
-        completed = False
-        route_missing = _checkpoint_route_missing_reason(
+        if not self.has_pending_mint(state.mint):
+            return 0
+        batch = _OutcomeBatch()
+        missing = _checkpoint_route_missing_reason(
             state,
             now,
             stale_after_seconds=self.settings.stale_market_seconds,
@@ -1922,101 +2067,186 @@ class LearningEngine:
         for episode_id in self._evidence_episode_ids_by_mint.get(state.mint, ()):
             episode = self.evidence_episodes[episode_id]
             if (
-                episode.lane != LearningEvidenceLane.POLICY
-                or episode.status != LearningEvidenceStatus.PENDING
+                episode.lane == LearningEvidenceLane.POLICY
+                and episode.status == LearningEvidenceStatus.PENDING
             ):
+                self._resolve_due(batch, episode, now, state, missing)
+        observation = self.observations.get(state.mint)
+        if observation is not None and observation.status == LearningObservationStatus.PENDING:
+            self._resolve_due(batch, observation, now, state, missing)
+        return self._finish_batch(batch)
+
+    def _finish_batch(self, batch: _OutcomeBatch) -> int:
+        if batch.changed:
+            self._invalidate_timing_validation()
+            self._advance_primary_outcomes(batch.cohorts, outcomes_changed=True)
+            if batch.completed and not self._unsaved:
+                self._prune_complete_history()
+        if batch.failure is not None:
+            raise batch.failure
+        return batch.changed
+
+    def _resolve_due(
+        self,
+        batch: _OutcomeBatch,
+        row: _Trajectory,
+        now: datetime,
+        state: TokenState | None,
+        missing: str | None,
+        *,
+        expire_only: bool = False,
+    ) -> None:
+        """Stage only checkpoint maps. Published identities stay live for cached selections."""
+        if isinstance(row, LearningObservation):
+            lane, identity, entered = "discovery", row.observation_id, row.created_at
+        else:
+            lane, identity, entered = "policy", row.episode_id, row.entry_at
+        age = (now - entered).total_seconds()
+        if age < LEARNING_HORIZONS_SECONDS[0]:
+            return
+        if row.requires_pool and state is not None and state.venue != "pump_swap":
+            missing = "migration_route_unconfirmed"
+        draft = self._unsaved.get(identity)
+        retry = draft is not None
+        for horizon in LEARNING_HORIZONS_SECONDS:
+            key = str(horizon)
+            if age < horizon:
+                break
+            if key in (draft or row).checkpoints:
                 continue
-            age = max(0.0, (now - episode.entry_at).total_seconds())
-            episode_changed = False
-            for horizon in LEARNING_HORIZONS_SECONDS:
-                key = str(horizon)
-                if key in episode.checkpoints or age < horizon:
+            late = age > horizon + CHECKPOINT_GRACE_SECONDS
+            if expire_only:
+                if not late:
                     continue
-                episode.checkpoint_attempts[key] = episode.checkpoint_attempts.get(key, 0) + 1
-                if age > horizon + CHECKPOINT_GRACE_SECONDS:
-                    missing_reason = route_missing or "checkpoint_window_elapsed"
-                    episode.checkpoints[key] = LearningCheckpoint(
-                        horizon_seconds=horizon,
-                        observed_at=now,
-                        missing_reason=missing_reason,
-                    )
-                    self._mark_size_trials_missing(episode, horizon, now, missing_reason)
-                elif route_missing is not None:
+            else:
+                row.checkpoint_attempts[key] = row.checkpoint_attempts.get(key, 0) + 1
+                if missing is not None and not late:
+                    if self.monitor is not None:
+                        self.monitor.attempt(lane, horizon, missing)
                     continue
-                elif episode.token_units is None or episode.entry_cost_lamports is None:
-                    missing_reason = "policy_entry_economics_unavailable"
-                    episode.checkpoints[key] = LearningCheckpoint(
-                        horizon_seconds=horizon,
-                        observed_at=now,
-                        missing_reason=missing_reason,
-                    )
-                    self._mark_size_trials_missing(episode, horizon, now, missing_reason)
-                else:
-                    try:
-                        exit_quote = quote_sell(
-                            virtual_token_reserves=state.virtual_token_reserves,
-                            virtual_sol_reserves=state.virtual_quote_reserves,
-                            token_units=episode.token_units,
-                            fee_bps=(
-                                state.fee_bps
-                                if state.reserve_fee_components is not None
-                                else state.fee_bps or episode.fee_bps
-                            ),
-                            fee_components=state.reserve_fee_components,
-                            lp_fee_bps=state.reserve_lp_fee_bps,
-                            network_fee_lamports=self._checkpoint_network_fee(episode),
-                            real_quote_reserves=state.real_quote_reserves,
-                        )
-                        net_return = (
-                            exit_quote.wallet_sol_lamports - episode.entry_cost_lamports
-                        ) / episode.entry_cost_lamports
-                        episode.checkpoints[key] = LearningCheckpoint(
-                            horizon_seconds=horizon,
-                            observed_at=now,
-                            net_return=max(-1.0, min(10.0, net_return)),
-                            exit_value_lamports=exit_quote.wallet_sol_lamports,
-                            route_snapshot=state.reserve_audit,
-                            route_source=state.reserve_source or state.venue,
-                            route_event_id=state.last_reserve_event_id or state.last_event_id,
-                            reserve_observed_at=state.last_reserve_at or state.last_event_at or now,
-                            reserve_age_seconds=max(
-                                0.0,
-                                (
-                                    now - (state.last_reserve_at or state.last_event_at or now)
-                                ).total_seconds(),
-                            ),
-                        )
-                    except ValueError as exc:
-                        episode.checkpoints[key] = _failed_quote_checkpoint(
-                            state,
-                            now,
-                            horizon,
-                            exc,
-                        )
-                    self._observe_size_checkpoint(episode, state, horizon, now)
-                episode_changed = True
-                changed += 1
-                self.collection_diagnostics.record(
-                    "policy",
-                    horizon,
-                    "expired"
-                    if age > horizon + CHECKPOINT_GRACE_SECONDS
-                    else "usable"
-                    if episode.checkpoints[key].net_return is not None
-                    else "unavailable",
-                    trajectory_id=episode.episode_id,
+            if draft is None:
+                draft = row.model_copy(
+                    update={
+                        "checkpoints": dict(row.checkpoints),
+                        "size_trials": {
+                            k: t.model_copy(update={"checkpoints": dict(t.checkpoints)})
+                            for k, t in row.size_trials.items()
+                        },
+                    }
                 )
-                if horizon == PRIMARY_HORIZON_SECONDS:
-                    primary_cohorts.add((episode.risk_mode, episode.configuration_fingerprint))
-            if len(episode.checkpoints) == len(LEARNING_HORIZONS_SECONDS):
-                episode.status = LearningEvidenceStatus.COMPLETE
-                episode.completed_at = now
-                episode.completion_reason = "all_horizons_resolved"
-                episode_changed = True
-                completed = True
-            if episode_changed:
-                self.database.save_learning_evidence_episode(episode)
-        return changed, primary_cohorts, completed
+            if late or row.token_units is None or row.entry_cost_lamports is None:
+                reason = "policy_entry_economics_unavailable"
+                if expire_only:
+                    reason = missing or _expired_checkpoint_reason(
+                        state,
+                        now,
+                        stale_after_seconds=self.settings.stale_market_seconds,
+                        requires_pool=row.requires_pool,
+                    )
+                elif late:
+                    reason = missing or "checkpoint_window_elapsed"
+                draft.checkpoints[key] = LearningCheckpoint(
+                    horizon_seconds=horizon,
+                    observed_at=now,
+                    missing_reason=reason,
+                )
+                self._mark_size_trials_missing(draft, horizon, now, reason)
+                continue
+            assert state is not None
+            try:
+                quote = quote_state(
+                    state,
+                    Side.SELL,
+                    row.token_units,
+                    state.fee_bps
+                    if state.reserve_fee_components is not None
+                    else state.fee_bps or row.fee_bps,
+                    self._checkpoint_network_fee(row),
+                    now=now,
+                    monitor=self.monitor,
+                    consumer=lane,
+                    stale_after=self.settings.stale_market_seconds,
+                    requires_pool=row.requires_pool,
+                )
+                net_return = (
+                    quote.wallet_sol_lamports - row.entry_cost_lamports
+                ) / row.entry_cost_lamports
+                reserve_at = state.last_reserve_at or state.last_event_at or now
+                draft.checkpoints[key] = LearningCheckpoint(
+                    horizon_seconds=horizon,
+                    observed_at=now,
+                    net_return=max(-1.0, min(10.0, net_return)),
+                    exit_value_lamports=quote.wallet_sol_lamports,
+                    route_snapshot=state.reserve_audit,
+                    route_source=state.reserve_source or state.venue,
+                    route_event_id=state.last_reserve_event_id or state.last_event_id,
+                    reserve_observed_at=reserve_at,
+                    reserve_age_seconds=max(0.0, (now - reserve_at).total_seconds()),
+                )
+            except ValueError as exc:
+                draft.checkpoints[key] = _failed_quote_checkpoint(state, now, horizon, exc)
+            self._observe_size_checkpoint(draft, state, horizon, now)
+
+        if draft is None:
+            return
+        complete = len(draft.checkpoints) == len(LEARNING_HORIZONS_SECONDS)
+        if isinstance(draft, LearningEvidenceEpisode):
+            assert isinstance(row, LearningEvidenceEpisode)
+            draft.order_id = row.order_id
+            if complete and draft.status != LearningEvidenceStatus.COMPLETE:
+                draft.status = LearningEvidenceStatus.COMPLETE
+                draft.completed_at = now
+                draft.completion_reason = "all_horizons_resolved"
+        elif complete:
+            draft.status = LearningObservationStatus.COMPLETE
+        resolved = [int(k) for k in draft.checkpoints if k not in row.checkpoints]
+        try:
+            # Both tables upsert by the original identity, including after a lost
+            # acknowledgement. Never attribute a retry to a later market sample.
+            self._save_outcomes(draft, resolved, None if retry else state)
+        except BaseException as error:
+            self._unsaved[identity] = draft
+            if not isinstance(error, Exception):
+                raise
+            # Let the other lane collect this same observation before propagating.
+            batch.failure = batch.failure or error
+            return
+        self._unsaved.pop(identity, None)
+        row.checkpoints = draft.checkpoints
+        for name, trial in row.size_trials.items():
+            trial.checkpoints = draft.size_trials[name].checkpoints
+        if isinstance(row, LearningEvidenceEpisode):
+            assert isinstance(draft, LearningEvidenceEpisode)
+            row.completed_at, row.completion_reason = draft.completed_at, draft.completion_reason
+            row.status = draft.status
+        else:
+            assert isinstance(draft, LearningObservation)
+            row.status = draft.status
+
+        batch.changed += len(resolved)
+        batch.completed |= complete
+        for horizon in resolved:
+            point = row.checkpoints[str(horizon)]
+            expired = (
+                point.observed_at - entered
+            ).total_seconds() > horizon + CHECKPOINT_GRACE_SECONDS
+            self.collection_diagnostics.record(
+                lane,
+                horizon,
+                "expired"
+                if expired
+                else "usable"
+                if point.net_return is not None
+                else "unavailable",
+                trajectory_id=identity,
+            )
+            if horizon == PRIMARY_HORIZON_SECONDS or (
+                isinstance(row, LearningEvidenceEpisode)
+                and horizon == RISK_LIMITS[row.risk_mode].max_hold_seconds
+            ):
+                batch.cohorts.add((row.risk_mode, row.configuration_fingerprint))
+                if isinstance(row, LearningObservation) and point.net_return is not None:
+                    self._record_usable_outcome(row)
 
     @timed_work("checkpoint_govern")
     def _advance_primary_outcomes(
@@ -2067,19 +2297,19 @@ class LearningEngine:
                 )
                 continue
             try:
-                exit_quote = quote_sell(
-                    virtual_token_reserves=state.virtual_token_reserves,
-                    virtual_sol_reserves=state.virtual_quote_reserves,
-                    token_units=trial.token_units,
-                    fee_bps=(
-                        state.fee_bps
-                        if state.reserve_fee_components is not None
-                        else state.fee_bps or observation.fee_bps
-                    ),
-                    fee_components=state.reserve_fee_components,
-                    lp_fee_bps=state.reserve_lp_fee_bps,
-                    network_fee_lamports=self._checkpoint_network_fee(observation),
-                    real_quote_reserves=state.real_quote_reserves,
+                exit_quote = quote_state(
+                    state,
+                    Side.SELL,
+                    trial.token_units,
+                    state.fee_bps
+                    if state.reserve_fee_components is not None
+                    else state.fee_bps or observation.fee_bps,
+                    self._checkpoint_network_fee(observation),
+                    now=now,
+                    monitor=self.monitor,
+                    consumer="size_exit",
+                    stale_after=self.settings.stale_market_seconds,
+                    requires_pool=trial.requires_pool,
                 )
                 net_return = (
                     exit_quote.wallet_sol_lamports - trial.entry_cost_lamports
@@ -2144,11 +2374,17 @@ class LearningEngine:
         A mint shared by several trajectories is fetched once; each original clock still applies.
         Cached work excludes stale routes before spending its budget. RPC work excludes fresh
         routes. The final 15 seconds get priority within each lane; otherwise failed attempts
-        rotate behind unserved mints. Neither urgency nor a retry extends the original clock.
+        rotate behind unserved mints. Within each urgency band prefer cache evidence
+        that cannot wait another heartbeat. Never extend the original clock.
         """
         lanes: dict[str, dict[str, datetime]] = {"policy": {}, "discovery": {}}
         targets = CollectionTargets()
         channel = "cache" if fresh else "rpc"
+        last_turn: set[str] = set()
+        reserve_cutoff = now - timedelta(
+            seconds=self.settings.stale_market_seconds - HEARTBEAT_SECONDS
+        )
+        checkpoint_cutoff = now - timedelta(seconds=CHECKPOINT_GRACE_SECONDS - HEARTBEAT_SECONDS)
         sample = (
             {lane: [[0] * 5 for _ in LEARNING_HORIZONS_SECONDS] for lane in lanes}
             if measure_selection
@@ -2165,16 +2401,24 @@ class LearningEngine:
                 item.created_at,
                 item.checkpoints,
                 getattr(item, "observation_id", ""),
+                getattr(item, "requires_pool", False),
             )
             for item in self.observations.values()
             if item.status == LearningObservationStatus.PENDING
         ] + [
-            ("policy", item.mint, item.entry_at, item.checkpoints, getattr(item, "episode_id", ""))
+            (
+                "policy",
+                item.mint,
+                item.entry_at,
+                item.checkpoints,
+                getattr(item, "episode_id", ""),
+                getattr(item, "requires_pool", False),
+            )
             for item in self.evidence_episodes.values()
             if item.lane == LearningEvidenceLane.POLICY
             and item.status == LearningEvidenceStatus.PENDING
         ]
-        for lane, mint, entered_at, checkpoints, trajectory_id in items:
+        for lane, mint, entered_at, checkpoints, trajectory_id, requires_pool in items:
             excluded = not fresh and excluded_mints is not None and mint in excluded_mints
             state = states.get(mint)
             is_fresh = (
@@ -2226,10 +2470,20 @@ class LearningEngine:
                         sample[lane][horizon_index][4 if expired else 0] += 1
                     if expired:
                         continue
-                    lanes[lane][mint] = min(lanes[lane].get(mint, due_at), due_at)
                     if diagnostics is not None:
                         diagnostics.track(lane, horizon, trajectory_id)
                         diagnostics.record(lane, horizon, channel + "_due")
+                    if fresh:
+                        # The entry contract can require a verified pool even when a
+                        # fresh curve exists. Keep the clock and its due denominator.
+                        if requires_pool and state.venue != "pump_swap":
+                            if self.monitor is not None:
+                                self.monitor.attempt(lane, horizon, "migration_route_unconfirmed")
+                            continue
+                        observed = state.last_reserve_at or state.last_event_at
+                        if due_at <= checkpoint_cutoff or (observed and observed <= reserve_cutoff):
+                            last_turn.add(mint)
+                    lanes[lane][mint] = min(lanes[lane].get(mint, due_at), due_at)
                     if selection is not None or diagnostics is not None:
                         targets.setdefault(mint, []).append((lane, horizon))
                         targets.identities.setdefault(mint, []).append(
@@ -2263,6 +2517,7 @@ class LearningEngine:
                 mints,
                 key=lambda mint: (
                     mints[mint] > urgent_before,
+                    mint not in last_turn,
                     served.get(mint, -1),
                     mints[mint],
                     mint,
@@ -2337,104 +2592,37 @@ class LearningEngine:
         *,
         states: dict[str, TokenState] | None = None,
     ) -> int:
-        changed = 0
-        primary_changed = False
-        primary_cohorts: set[tuple[RiskMode, str | None]] = set()
-        for observation in self.observations.values():
-            if observation.status != LearningObservationStatus.PENDING:
-                continue
-            age = max(0.0, (now - observation.created_at).total_seconds())
-            item_changed = False
-            for horizon in LEARNING_HORIZONS_SECONDS:
-                key = str(horizon)
-                if key in observation.checkpoints or age <= horizon + CHECKPOINT_GRACE_SECONDS:
-                    continue
-                observation.checkpoints[key] = LearningCheckpoint(
-                    horizon_seconds=horizon,
-                    observed_at=now,
-                    missing_reason=(
-                        "no_fresh_trade_near_horizon"
-                        if states is None
-                        else _expired_checkpoint_reason(
-                            states.get(observation.mint),
-                            now,
-                            stale_after_seconds=self.settings.stale_market_seconds,
-                        )
-                    ),
-                )
-                self._mark_size_trials_missing(
-                    observation,
-                    horizon,
+        batch = _OutcomeBatch()
+        missing = "no_fresh_trade_near_horizon" if states is None else None
+        for row in self.observations.values():
+            if row.status == LearningObservationStatus.PENDING:
+                self._resolve_due(
+                    batch,
+                    row,
                     now,
-                    observation.checkpoints[key].missing_reason or "checkpoint_window_elapsed",
+                    states.get(row.mint) if states is not None else None,
+                    missing,
+                    expire_only=True,
                 )
-                item_changed = True
-                changed += 1
-                self.collection_diagnostics.record(
-                    "discovery", horizon, "expired", trajectory_id=observation.observation_id
-                )
-                primary_changed = primary_changed or horizon == PRIMARY_HORIZON_SECONDS
-                if horizon == PRIMARY_HORIZON_SECONDS:
-                    primary_cohorts.add(
-                        (observation.risk_mode, observation.configuration_fingerprint)
+                if batch.failure:
+                    break
+        if not batch.failure:
+            for episode in self.evidence_episodes.values():
+                if (
+                    episode.lane == LearningEvidenceLane.POLICY
+                    and episode.status == LearningEvidenceStatus.PENDING
+                ):
+                    self._resolve_due(
+                        batch,
+                        episode,
+                        now,
+                        states.get(episode.mint) if states is not None else None,
+                        missing,
+                        expire_only=True,
                     )
-            if len(observation.checkpoints) == len(LEARNING_HORIZONS_SECONDS):
-                observation.status = LearningObservationStatus.COMPLETE
-            if item_changed:
-                self.database.save_learning_observation(observation)
-        for episode in self.evidence_episodes.values():
-            if (
-                episode.lane != LearningEvidenceLane.POLICY
-                or episode.status != LearningEvidenceStatus.PENDING
-            ):
-                continue
-            age = max(0.0, (now - episode.entry_at).total_seconds())
-            item_changed = False
-            for horizon in LEARNING_HORIZONS_SECONDS:
-                key = str(horizon)
-                if key in episode.checkpoints or age <= horizon + CHECKPOINT_GRACE_SECONDS:
-                    continue
-                state = states.get(episode.mint) if states is not None else None
-                episode.checkpoints[key] = LearningCheckpoint(
-                    horizon_seconds=horizon,
-                    observed_at=now,
-                    missing_reason=(
-                        "no_fresh_trade_near_horizon"
-                        if states is None
-                        else _expired_checkpoint_reason(
-                            state,
-                            now,
-                            stale_after_seconds=self.settings.stale_market_seconds,
-                        )
-                    ),
-                )
-                self._mark_size_trials_missing(
-                    episode,
-                    horizon,
-                    now,
-                    episode.checkpoints[key].missing_reason or "checkpoint_window_elapsed",
-                )
-                item_changed = True
-                changed += 1
-                self.collection_diagnostics.record(
-                    "policy", horizon, "expired", trajectory_id=episode.episode_id
-                )
-                primary_changed = primary_changed or horizon == PRIMARY_HORIZON_SECONDS
-                if horizon == PRIMARY_HORIZON_SECONDS:
-                    primary_cohorts.add((episode.risk_mode, episode.configuration_fingerprint))
-            if len(episode.checkpoints) == len(LEARNING_HORIZONS_SECONDS):
-                episode.status = LearningEvidenceStatus.COMPLETE
-                episode.completed_at = now
-                episode.completion_reason = "all_horizons_resolved"
-                item_changed = True
-            if item_changed:
-                self.database.save_learning_evidence_episode(episode)
-        if changed:
-            self._advance_primary_outcomes(primary_cohorts, outcomes_changed=True)
-        if changed:
-            self._prune_complete_history()
-            self._invalidate_timing_validation()
-        return changed
+                    if batch.failure:
+                        break
+        return self._finish_batch(batch)
 
     def assess(
         self,
@@ -2621,7 +2809,7 @@ class LearningEngine:
                     and selected != 1.0
                 )
                 if applied and planned_size is not None:
-                    planned_size = planned_size * selected
+                    planned_size = trade_budget(planned_size, selected) / 1_000_000_000
                     reasons.append(f"The qualified Challenger sizing skill selected {selected:g}x")
             receipt = ChallengerEvaluationReceipt(
                 artifact_version=artifact.version,
@@ -2970,7 +3158,7 @@ class LearningEngine:
                 activation_candidate is not None or skill_activation_candidate is not None
             ),
         )
-        skill_statuses = self.skill_statuses()
+        skill_statuses = self.skill_statuses(demo_mode=demo_mode)
         journey_page = self.champion_journey_page(limit=8)
         journey_cohort_key = _challenger_cohort_key(
             self.current_risk_mode,
@@ -3226,12 +3414,27 @@ class LearningEngine:
                 or state.joined_at is None
                 or state.active_version != version
                 or state.champion_version != version
-                or skill["health"]["state"] == "suspended"
+                or not self._skill_eligible(artifact)
+                or artifact.skill != skill["skill"]
+                or artifact.version != version
+                or not self._matches_skill_context(artifact)
+                or state.suspended_version == version
+                or skill["health"]["state"] in {"suspended", "degraded", "unverifiable"}
             ):
                 valid = False
                 continue
-            boundaries.append(max(state.joined_at, artifact.created_at))
-        valid = valid and len(boundaries) == len(versions)
+            for boundary in (
+                state.joined_at,
+                artifact.created_at,
+                artifact.training_cutoff_at,
+                artifact.evidence_ended_at,
+            ):
+                if boundary is not None:
+                    if boundary.utcoffset() is None:
+                        valid = False
+                    else:
+                        boundaries.append(boundary)
+        valid = valid and set(versions) <= {s["skill"] for s in skill_statuses}
         rows = (
             self._policy_evidence(
                 mode=self.current_risk_mode,
@@ -3241,7 +3444,7 @@ class LearningEngine:
             if valid
             else []
         )
-        return build_impact(
+        report = build_impact(
             rows,
             versions=versions,
             since=max(boundaries) if valid else None,
@@ -3249,7 +3452,10 @@ class LearningEngine:
             profile=context[1],
             normal_hold=context[2],
             now=datetime.now(UTC),
+            stale_after=self.settings.stale_market_seconds,
         )
+        report["baseline_version"] = self.baseline_version()
+        return report
 
     def baseline_scorecard(self) -> dict[str, Any]:
         """Describe current Baseline evidence without changing policy or inventing returns."""
@@ -3263,11 +3469,17 @@ class LearningEngine:
             baseline_version=baseline,
         )
         policy_observed = [episode for episode in policy if primary_key in episode.checkpoints]
-        policy_returns = [
-            float(checkpoint.net_return)
-            for episode in policy_observed
-            if (checkpoint := episode.checkpoints[primary_key]).net_return is not None
-        ]
+        now = datetime.now(UTC)
+        policy_returns = []
+        for episode in policy_observed:
+            try:
+                result = economic_return(
+                    episode, PRIMARY_HORIZON_SECONDS, now, self.settings.stale_market_seconds
+                )
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if result is not None:
+                policy_returns.append(result)
         policy_impacts = [
             float(episode.entry_price_impact_fraction)
             for episode in policy
@@ -3296,12 +3508,16 @@ class LearningEngine:
                 episode
                 for episode in episodes
                 if episode.status == LearningEvidenceStatus.COMPLETE
-                and episode.realized_return_fraction is not None
+                and episode.entry_account_minor
+                and episode.entry_account_minor > 0
+                and episode.realized_account_minor is not None
+                and episode.realized_account_minor >= 0
             ]
             returns = [
-                float(value)
+                (proceeds - cost) / cost
                 for episode in realized
-                if (value := episode.realized_return_fraction) is not None
+                if (cost := episode.entry_account_minor)
+                and (proceeds := episode.realized_account_minor) is not None
             ]
             holds = [
                 max(0.0, (episode.completed_at - episode.entry_at).total_seconds())
@@ -3383,7 +3599,7 @@ class LearningEngine:
             "changes_policy": False,
         }
 
-    def skill_statuses(self) -> list[dict[str, Any]]:
+    def skill_statuses(self, *, demo_mode: bool = False) -> list[dict[str, Any]]:
         statuses: list[dict[str, Any]] = []
         for skill in (
             ChallengerSkill.ENTRY,
@@ -3437,9 +3653,44 @@ class LearningEngine:
                     "uplift_upper_bound": None,
                 }
             )
+            join = self._participation_checks.get(skill.value)
+            if not champion or not join or join.get("artifact_version") != champion.version:
+                join = None
+            blockers = []
+            if not active_version:
+                if self.mode == LearningMode.OFF or demo_mode:
+                    blockers.append("Live learning paused")
+                if not self.consent_granted or (
+                    not self.auto_participation and self.mode != LearningMode.ACTIVE
+                ):
+                    blockers.append("Activation permission required")
+                if not champion:
+                    blockers.append("No retained Champion for this context")
+                elif not self._matches_skill_context(champion) or champion.skill != skill:
+                    blockers.append("Champion belongs to a different evidence contract")
+                elif not self._skill_eligible(champion):
+                    blockers.append("Champion unavailable under current qualification rules")
+                elif status == "suspended":
+                    blockers.append("Suspended pending recovery or replacement")
+                elif join and not join["ready"]:
+                    if join["usable_count"] < TOURNAMENT_MINIMUM_COMMON_OUTCOMES:
+                        needed = TOURNAMENT_MINIMUM_COMMON_OUTCOMES - join["usable_count"]
+                        blockers.append(f"Need {needed} more usable forward pairs")
+                    if join["availability_fraction"] < join["minimum_availability_fraction"]:
+                        blockers.append("Forward coverage below the required minimum")
+                    if join["uplift_lower_bound"] is None or join["uplift_lower_bound"] <= 0:
+                        blockers.append("Positive lower bound on forward advantage required")
+                    if join["harm_fraction"] > SIZING_MAXIMUM_HARM_FRACTION:
+                        blockers.append(f"Forward harm exceeds {SIZING_MAXIMUM_HARM_FRACTION:.0%}")
+                if not blockers:
+                    blockers.append("Awaiting current activation checks")
             statuses.append(
                 {
                     "skill": skill.value,
+                    "activation_blockers": blockers,
+                    "promotion_blockers": _promotion_blockers(state.last_tournament)
+                    if state
+                    else [],
                     "label": {
                         ChallengerSkill.ENTRY: "Entry selection",
                         ChallengerSkill.MANIPULATION: "Manipulation defence",
@@ -3458,13 +3709,7 @@ class LearningEngine:
                         else None
                     ),
                     "active_version": active_version,
-                    "support_proof": (
-                        self._participation_checks.get(skill.value)
-                        if champion is not None
-                        and self._participation_checks.get(skill.value, {}).get("artifact_version")
-                        == champion.version
-                        else None
-                    ),
+                    "support_proof": join,
                     "common_forward_count": (
                         state.common_forward_count if state is not None else 0
                     ),
@@ -3984,7 +4229,7 @@ class LearningEngine:
         if (
             self.mode == LearningMode.ACTIVE
             and exit_artifact is not None
-            and exit_artifact.qualified
+            and self._skill_eligible(exit_artifact)
             and exit_artifact.skill == ChallengerSkill.EXIT
             and exit_artifact.risk_mode == mode
             and exit_artifact.configuration_fingerprint == self.configuration_fingerprint()
@@ -4719,6 +4964,8 @@ class LearningEngine:
                 "rank_fit": model.learner_correlation,
                 "baseline_rank_fit": model.baseline_correlation,
                 "top_return": model.learner_top_mean_return,
+                "baseline_top_return": model.baseline_top_mean_return,
+                "in_distribution_fraction": model.validation_in_distribution_fraction,
                 "top_uplift": (model.learner_top_mean_return - model.baseline_top_mean_return),
                 "outcome_availability": model.outcome_availability_fraction,
                 "policy_samples": model.policy_validation_count,
@@ -4741,6 +4988,11 @@ class LearningEngine:
             cohort_key,
             defer_tournament=defer_tournament,
         )
+
+    def _skill_skip(self, family: str, reason: str) -> None:
+        # Private training result only. Never write into a model or its proof.
+        if self._training_output is not None:
+            self._training_output.skips.setdefault(family, reason)
 
     def _publish_nonlinear_entry_artifact(
         self,
@@ -4765,6 +5017,10 @@ class LearningEngine:
             or len(training) < XGBOOST_MINIMUM_TRAINING_SAMPLES
             or not validation
         ):
+            self._skill_skip(
+                "nonlinear_entry",
+                "training_rows" if len(training) < XGBOOST_MINIMUM_TRAINING_SAMPLES else "context",
+            )
             return None
         cohort_key = _challenger_cohort_key(
             risk_mode,
@@ -4773,6 +5029,7 @@ class LearningEngine:
             FEATURE_SCHEMA_VERSION,
         )
         if cohort_key is None:
+            self._skill_skip("nonlinear_entry", "context")
             return None
         training_matrix = [
             [float(observation.features[name]) for name in FEATURE_NAMES]
@@ -4780,6 +5037,7 @@ class LearningEngine:
         ]
         payload = fit_xgboost(training_matrix, [outcome for _, outcome in training])
         if payload is None:
+            self._skill_skip("nonlinear_entry", "fit_unavailable")
             return None
         booster = load_xgboost(payload)
         validation_matrix = [
@@ -4927,6 +5185,7 @@ class LearningEngine:
                 "rank_fit": learner_correlation,
                 "baseline_rank_fit": baseline_correlation,
                 "top_return": learner_top_mean,
+                "baseline_top_return": baseline_top_mean,
                 "top_uplift": learner_top_mean - baseline_top_mean,
                 "outcome_availability": outcome_availability,
                 "in_distribution_fraction": in_distribution_fraction,
@@ -4972,6 +5231,7 @@ class LearningEngine:
             or not training
             or not validation
         ):
+            self._skill_skip("manipulation", "context_or_split")
             return
         cohort_key = _challenger_cohort_key(
             risk_mode,
@@ -4981,6 +5241,7 @@ class LearningEngine:
         )
         fitted = _fit(training, feature_names=MANIPULATION_FEATURE_NAMES)
         if cohort_key is None or fitted is None:
+            self._skill_skip("manipulation", "context" if cohort_key is None else "fit_unavailable")
             return
         predictions = [
             _predict_named_parts(fitted, item.features, MANIPULATION_FEATURE_NAMES)
@@ -5117,12 +5378,13 @@ class LearningEngine:
         risk_mode: RiskMode,
         configuration_fingerprint: str | None,
         baseline_version: str,
-        rows: list[tuple[LearningObservation, float]],
-        training: list[tuple[LearningObservation, float]],
-        validation: list[tuple[LearningObservation, float]],
-        embargoed_count: int,
+        rows: list[tuple[LearningObservation, float]] | None = None,
+        training: list[tuple[LearningObservation, float]] | None = None,
+        validation: list[tuple[LearningObservation, float]] | None = None,
+        embargoed_count: int = 0,
     ) -> None:
         if not configuration_fingerprint or baseline_version not in LEARNABLE_BASELINE_VERSIONS:
+            self._skill_skip("sizing", "context")
             return
         cohort_key = _challenger_cohort_key(
             risk_mode,
@@ -5136,6 +5398,21 @@ class LearningEngine:
             baseline_version=baseline_version,
         )
         if len(evidence) < MINIMUM_TRAINING_SAMPLES:
+            self._skill_skip("sizing", "policy_rows")
+            return
+        progress = self._policy_progress(
+            ChallengerSkill.SIZING,
+            evidence,
+            risk_mode,
+            configuration_fingerprint,
+            respect_interval=self._training_output is not None,
+        )
+        if progress is None:
+            enough = (
+                sum(str(PRIMARY_HORIZON_SECONDS) in row.checkpoints for row in evidence)
+                >= MINIMUM_FIT_SAMPLES
+            )
+            self._skill_skip("sizing", "readiness_interval" if enough else "usable_targets")
             return
         evidence_validation_count = max(MINIMUM_VALIDATION_SAMPLES, len(evidence) // 3)
         raw_training_evidence = evidence[:-evidence_validation_count]
@@ -5152,8 +5429,20 @@ class LearningEngine:
             for episode in training_evidence
             if (target := _best_size_multiplier(episode)) is not None
         ]
-        fitted = _fit(training_targets, feature_names=SIZING_FEATURE_NAMES)
+        fitted = (
+            _fit(training_targets, feature_names=SIZING_FEATURE_NAMES)
+            if len(training_targets) >= MINIMUM_FIT_SAMPLES
+            else None
+        )
         if cohort_key is None or len(training_targets) < MINIMUM_FIT_SAMPLES or fitted is None:
+            self._skill_skip(
+                "sizing",
+                "context"
+                if cohort_key is None
+                else "usable_targets"
+                if len(training_targets) < MINIMUM_FIT_SAMPLES
+                else "fit_unavailable",
+            )
             return
         policy_rows: list[tuple[LearningEvidenceEpisode, float, float, bool]] = []
         in_distribution_count = 0
@@ -5205,7 +5494,7 @@ class LearningEngine:
             version=(
                 f"{SKILL_ARTIFACT_VERSION_PREFIX}sizing-{risk_mode.value}-"
                 f"{configuration_fingerprint}-{self.outcomes_seen}-"
-                f"{int(datetime.now(UTC).timestamp())}"
+                f"{progress['policy_through_us']}-{progress['policy_at_cutoff']}"
             ),
             schema_version=CHALLENGER_SKILL_SCHEMA_VERSION,
             skill=ChallengerSkill.SIZING,
@@ -5236,6 +5525,7 @@ class LearningEngine:
             feature_names=list(SIZING_FEATURE_NAMES),
             parameters=parameters,
             metrics={
+                **progress,
                 "policy_samples": len(policy_rows),
                 "policy_changes": changes,
                 "outcome_availability": availability,
@@ -5258,6 +5548,7 @@ class LearningEngine:
         baseline_version: str,
     ) -> None:
         if not configuration_fingerprint or baseline_version not in LEARNABLE_BASELINE_VERSIONS:
+            self._skill_skip("exit", "context")
             return
         cohort_key = _challenger_cohort_key(
             risk_mode,
@@ -5266,6 +5557,7 @@ class LearningEngine:
             FEATURE_SCHEMA_VERSION,
         )
         if cohort_key is None:
+            self._skill_skip("exit", "context")
             return
         baseline_horizon = RISK_LIMITS[risk_mode].max_hold_seconds
         candidates = tuple(
@@ -5281,6 +5573,17 @@ class LearningEngine:
             if all(str(horizon) in episode.checkpoints for horizon in candidates)
         ][-HOLD_TIMING_WINDOW_OBSERVATIONS:]
         if len(evidence) < HOLD_TIMING_MINIMUM_SAMPLES:
+            self._skill_skip("exit", "complete_horizons")
+            return
+        progress = self._policy_progress(
+            ChallengerSkill.EXIT,
+            evidence,
+            risk_mode,
+            configuration_fingerprint,
+            respect_interval=self._training_output is not None,
+        )
+        if progress is None:
+            self._skill_skip("exit", "readiness_interval")
             return
         validation_count = max(MINIMUM_VALIDATION_SAMPLES, len(evidence) // 3)
         raw_training = evidence[:-validation_count]
@@ -5295,6 +5598,7 @@ class LearningEngine:
             )
         ]
         if len(training) < MINIMUM_FIT_SAMPLES:
+            self._skill_skip("exit", "embargo")
             return
         training_utilities = {
             horizon: _mean_horizon_utility(training, horizon) for horizon in candidates
@@ -5334,7 +5638,7 @@ class LearningEngine:
             version=(
                 f"{SKILL_ARTIFACT_VERSION_PREFIX}exit-{risk_mode.value}-"
                 f"{configuration_fingerprint}-{self.outcomes_seen}-"
-                f"{int(datetime.now(UTC).timestamp())}"
+                f"{progress['policy_through_us']}-{progress['policy_at_cutoff']}"
             ),
             schema_version=CHALLENGER_SKILL_SCHEMA_VERSION,
             skill=ChallengerSkill.EXIT,
@@ -5368,6 +5672,7 @@ class LearningEngine:
             embargoed_count=len(raw_training) - len(training),
             parameters=parameters,
             metrics={
+                **progress,
                 "selected_training_utility": training_utilities[selected],
                 "baseline_training_utility": training_utilities[baseline_horizon],
                 "selected_validation_utility": _mean_horizon_utility(validation, selected),
@@ -5407,9 +5712,11 @@ class LearningEngine:
                 and (value := row.checkpoints[str(horizon)].net_return) is not None
             ]
             if len(rows) < MINIMUM_FIT_SAMPLES:
+                self._skill_skip("contextual_exit", f"usable_{horizon}")
                 return
             parts = _fit(rows, feature_names=exit_context.FEATURES)
             if parts is None:
+                self._skill_skip("contextual_exit", f"fit_{horizon}")
                 return
             models[str(horizon)] = dict(
                 zip(("means", "scales", "coefficients"), parts, strict=True)
@@ -6120,10 +6427,9 @@ class LearningEngine:
                 usable_count >= TOURNAMENT_MINIMUM_COMMON_OUTCOMES
                 and availability >= minimum_coverage
             )
-            winner_veto_guard = candidate_winner_vetoes <= champion_winner_vetoes + max(
-                1, usable_count // 20
-            )
-            harm_guard = candidate_harm_count <= max(1, int(usable_count * 0.35))
+            max_vetoes, max_harm = _promotion_limits(usable_count, champion_winner_vetoes)
+            winner_veto_guard = candidate_winner_vetoes <= max_vetoes
+            harm_guard = candidate_harm_count <= max_harm
             promoted = bool(
                 enough and lower is not None and lower > 0 and winner_veto_guard and harm_guard
             )
@@ -6241,6 +6547,8 @@ class LearningEngine:
             artifact
             if artifact is not None
             and self._skill_eligible(artifact)
+            and artifact.skill == ChallengerSkill.ENTRY
+            and self._matches_skill_context(artifact)
             and (
                 artifact.model_family != StatisticalModelFamily.XGBOOST
                 or self._load_nonlinear_artifact(artifact) is not None
@@ -6271,6 +6579,7 @@ class LearningEngine:
             state is None
             or state.champion_version != artifact.version
             or not self._skill_eligible(artifact)
+            or not self._matches_skill_context(artifact)
             or (artifact.skill == ChallengerSkill.EXIT and not _exit_artifact_available(artifact))
             or (
                 artifact.model_family == StatisticalModelFamily.XGBOOST
@@ -6780,6 +7089,8 @@ class LearningEngine:
             if (
                 artifact is None
                 or state is None
+                or not self.consent_granted
+                or not self._matches_skill_context(artifact)
                 or not self._skill_eligible(artifact)
                 or not math.isfinite(self._support_coverage_minimum(artifact, state))
                 or (
@@ -6858,6 +7169,19 @@ class LearningEngine:
         minimum_coverage = (
             self._support_coverage_minimum(artifact, state) if artifact is not None else math.inf
         )
+
+        def suspended(reason: str) -> dict[str, Any]:
+            return {
+                "state": "suspended",
+                "model_version": version,
+                "observed_count": 0,
+                "usable_count": 0,
+                "availability_fraction": 0.0,
+                "estimated_uplift": None,
+                "uplift_upper_bound": None,
+                "suspension_reason": reason,
+            }
+
         if (
             artifact is None
             or not self._skill_eligible(artifact)
@@ -6870,18 +7194,9 @@ class LearningEngine:
                 )
             )
         ):
-            return {
-                "state": "suspended",
-                "model_version": version,
-                "observed_count": 0,
-                "usable_count": 0,
-                "availability_fraction": 0.0,
-                "estimated_uplift": None,
-                "uplift_upper_bound": None,
-                "suspension_reason": (
-                    "artifact_unavailable" if artifact is None else "activation_proof_unavailable"
-                ),
-            }
+            return suspended(
+                "artifact_unavailable" if artifact is None else "activation_proof_unavailable"
+            )
         downstream = {item.value for item in order[order.index(skill) + 1 :]}
         active_context = {**dependencies, skill.value: version}
         observed: list[LearningEvidenceEpisode] = []
@@ -6899,6 +7214,10 @@ class LearningEngine:
                 policy_rows[cohort] = evidence
         else:
             evidence = policy_rows[cohort]
+        # Isolate the artifact's population even when the current contract differs.
+        # No historical population can establish health for a different context.
+        if not self._matches_skill_context(artifact):
+            return suspended("evidence_contract_changed")
         for observation in evidence:
             if (
                 observation.risk_mode != artifact.risk_mode
@@ -7228,6 +7547,8 @@ class LearningEngine:
             if (
                 state is None
                 or artifact is None
+                or artifact.skill != skill
+                or not self._matches_skill_context(artifact)
                 or not self._skill_eligible(artifact)
                 or (
                     artifact.skill == ChallengerSkill.EXIT
@@ -7682,9 +8003,49 @@ class LearningEngine:
     ) -> None:
         if self._training_output is None:
             self._govern_active_model()
+        with self._policy_selection_scope():
+            if self._discovery_due:
+                self._fit_discovery(target_mode, target_configuration)
+            else:
+                self.fit_result = "readiness_interval"
+            if target_mode is None:
+                target_mode = self.current_risk_mode
+                target_configuration = self.configuration_fingerprint()
+            if (
+                target_mode == self.current_risk_mode
+                and target_configuration == self.configuration_fingerprint()
+            ):
+                if self.fit_result != "fitted":
+                    self._skill_skip("discovery", self.fit_result)
+                self._publish_sizing_artifact(
+                    risk_mode=target_mode,
+                    configuration_fingerprint=target_configuration,
+                    baseline_version=self.baseline_version(),
+                )
+                self._publish_exit_artifact(
+                    risk_mode=target_mode,
+                    configuration_fingerprint=target_configuration,
+                    baseline_version=self.baseline_version(),
+                )
+                if (
+                    self._training_output is not None
+                    and self._training_output.artifacts
+                    and not self._training_output.models
+                ):
+                    self.fit_result = "policy_only"
+                if self._training_output is None:
+                    self._advance_entry_tournaments()
+        if self._training_output is None:
+            self._prune_model_history()
+            self._govern_active_model()
+
+    def _fit_discovery(
+        self, target_mode: RiskMode | None, target_configuration: str | None
+    ) -> None:
         all_rows = self._training_rows()
         self.outcomes_seen = max(self.outcomes_seen, len(all_rows))
         if not all_rows:
+            self.fit_result = "no_usable_rows"
             return
         if target_mode is None:
             target_mode = all_rows[-1][0].risk_mode
@@ -7708,9 +8069,11 @@ class LearningEngine:
             if outcome is not None:
                 rows.append((observation, outcome))
         if len(rows) < MINIMUM_TRAINING_SAMPLES:
+            self.fit_result = "insufficient_samples"
             return
         latest = self._latest_model_for_context(target_mode, target_configuration)
         if latest is not None and self._new_outcomes_since_model(latest) < RETRAIN_SAMPLE_INTERVAL:
+            self.fit_result = "readiness_interval"
             return
         validation_count = max(MINIMUM_VALIDATION_SAMPLES, len(rows) // 3)
         raw_training = rows[:-validation_count]
@@ -7722,9 +8085,11 @@ class LearningEngine:
             if row[0].checkpoints[str(PRIMARY_HORIZON_SECONDS)].observed_at <= validation_start
         ]
         if len(training) < MINIMUM_FIT_SAMPLES:
+            self.fit_result = "embargo"
             return
         candidate = _fit(training)
         if candidate is None:
+            self.fit_result = "fit_unavailable"
             return
         predictions = [_predict_parts(candidate, item.features) for item, _ in validation]
         outcomes = [outcome for _, outcome in validation]
@@ -7743,9 +8108,11 @@ class LearningEngine:
         in_distribution_fraction = sum(in_distribution) / len(in_distribution)
         baseline_versions = {observation.baseline_version for observation, _ in rows}
         if len(baseline_versions) != 1:
+            self.fit_result = "mixed_baseline"
             # Configuration identity should make this impossible, but mixed provenance must fail
             # closed rather than publishing a model whose Baseline dependency is ambiguous.
             return
+        self.fit_result = "fitted"
         baseline_version = next(iter(baseline_versions))
         policy_evidence = self._policy_evidence(
             mode=target_mode,
@@ -7939,25 +8306,6 @@ class LearningEngine:
                 resolved_count=len(resolved),
                 embargoed_count=len(raw_training) - len(training),
             )
-            self._publish_sizing_artifact(
-                risk_mode=target_mode,
-                configuration_fingerprint=target_configuration,
-                baseline_version=baseline_version,
-                rows=rows,
-                training=training,
-                validation=validation,
-                embargoed_count=len(raw_training) - len(training),
-            )
-            self._publish_exit_artifact(
-                risk_mode=target_mode,
-                configuration_fingerprint=target_configuration,
-                baseline_version=baseline_version,
-            )
-            if self._training_output is None:
-                self._advance_entry_tournaments()
-        if self._training_output is None:
-            self._prune_model_history()
-            self._govern_active_model()
 
     def context_outcomes_seen(
         self,
@@ -8762,6 +9110,7 @@ def _entry_validation_current(value: LearningModel | ChallengerSkillArtifact) ->
 def _skill_qualified(artifact: ChallengerSkillArtifact) -> bool:
     return (
         artifact.qualified
+        and artifact.metrics.get("evidence_schema_current") is not False
         and _entry_validation_current(artifact)
         and math.isfinite(coverage_policy.artifact_minimum(artifact))
         and coverage_policy.validation_current(artifact)
@@ -8935,7 +9284,53 @@ def _finite_proof_gates(gates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return gates
 
 
+def _promotion_limits(usable: int, incumbent_vetoes: int) -> tuple[int, int]:
+    return incumbent_vetoes + max(1, usable // 20), max(1, int(usable * 0.35))
+
+
+def _promotion_blockers(proof: dict[str, Any]) -> list[str]:
+    """Explain recorded common-forward operands only for the matching battle policy."""
+    if proof.get("proof_version") != TOURNAMENT_PROOF_VERSION or proof.get("result") not in {
+        "promoted",
+        "collecting",
+        "inconclusive",
+        "rejected",
+    }:
+        return []
+    usable = proof.get("common_usable_count", -1)
+    losing = proof.get("candidate_harm_count", -1)
+    vetoes = proof.get("candidate_winner_vetoes", -1)
+    previous = proof.get("champion_winner_vetoes", -1)
+    lower = proof.get("uplift_lower_bound")
+    coverage = proof.get("availability_fraction")
+    required = coverage_policy.saved_minimum(proof)
+    if not all(type(v) is int and v >= 0 for v in (usable, losing, vetoes, previous)):
+        return ["Incomplete contest evidence"]
+    reasons = []
+    max_vetoes, max_harm = _promotion_limits(usable, previous)
+    if usable < TOURNAMENT_MINIMUM_COMMON_OUTCOMES:
+        reasons.append(f"Need {TOURNAMENT_MINIMUM_COMMON_OUTCOMES} usable shared outcomes")
+    if not isinstance(coverage, int | float) or not coverage >= required:
+        reasons.append("Insufficient shared coverage")
+    if not isinstance(lower, int | float) or not lower > 0:
+        reasons.append("Positive lower bound against the incumbent required")
+    if vetoes > max_vetoes:
+        reasons.append("Too many additional winners vetoed")
+    if losing > max_harm:
+        reasons.append("Too many worse outcomes")
+    return reasons
+
+
 def _skill_qualification_gates(
+    skill: ChallengerSkill,
+    artifact: ChallengerSkillArtifact | None,
+) -> list[dict[str, Any]]:
+    if skill == ChallengerSkill.ENTRY and artifact and not coverage_policy.is_coach(artifact):
+        return _entry_family_proof_gates(artifact)
+    return _skill_policy_gates(skill, artifact)
+
+
+def _skill_policy_gates(
     skill: ChallengerSkill,
     artifact: ChallengerSkillArtifact | None,
 ) -> list[dict[str, Any]]:
@@ -8951,7 +9346,7 @@ def _skill_qualification_gates(
         gate_id: str,
         label: str,
         current: float | int | bool | None,
-        target: float | int | bool,
+        target: float | int | bool | None,
         comparison: str,
         passed: bool,
         unit: str,
@@ -8962,7 +9357,11 @@ def _skill_qualification_gates(
             "current": current,
             "target": target,
             "comparison": comparison,
-            "state": "passed" if passed else "collecting" if current is None else "not_met",
+            "state": "passed"
+            if passed
+            else "collecting"
+            if current is None or target is None
+            else "not_met",
             "unit": unit,
             "detail": "Server-authoritative, chronological proof for this skill only.",
         }
@@ -8982,6 +9381,24 @@ def _skill_qualification_gates(
             )
         ]
     specifications: tuple[tuple[str, str, float | int, str, str], ...]
+    if coverage_policy.is_coach(artifact):
+        # The artifact preserves the handoff, not all original experiment thresholds.
+        # The matching Coach experiment owns those gates. Ordinary fit metrics do
+        # not apply and would incorrectly show permanent evidence collection.
+        seeded = artifact.metrics.get("coach_seeded")
+        qualified = _skill_qualified(artifact)
+        return [
+            gate(
+                "coach_handoff",
+                "Coach research handoff",
+                seeded if isinstance(seeded, bool) else None,
+                True,
+                "=",
+                seeded is True,
+                "boolean",
+            ),
+            gate("qualified", "Independent proof", qualified, True, "=", qualified, "boolean"),
+        ]
     if skill == ChallengerSkill.ENTRY:
         specifications = (
             (
@@ -9014,6 +9431,14 @@ def _skill_qualification_gates(
             ),
             ("in_distribution_fraction", "Familiar evidence", 0.90, ">=", "fraction"),
             ("policy_samples", "Policy outcomes", 20, ">=", "count"),
+            (
+                "policy_outcome_availability",
+                "Policy coverage",
+                coverage_policy.artifact_minimum(artifact),
+                ">=",
+                "fraction",
+            ),
+            ("policy_supported", "Supported cases", ENTRY_MINIMUM_POLICY_SUPPORTED, ">=", "count"),
             ("policy_vetoes", "Tested vetoes", 5, ">=", "count"),
             ("policy_uplift_lower", "Conservative value", 0.0, ">", "fraction"),
             (
@@ -9057,6 +9482,45 @@ def _skill_qualification_gates(
             ),
         )
     gates: list[dict[str, Any]] = []
+    if (
+        skill == ChallengerSkill.EXIT
+        and not exit_context.is_contextual(artifact)
+        and artifact.schema_version in {"challenger-skill-v1", CHALLENGER_SKILL_SCHEMA_VERSION}
+    ):
+        # Explain the original operands, including the addition before comparison.
+        # Rounding a difference first can disagree with the actual eligibility gate.
+        baseline = artifact.parameters.get("baseline_horizon_seconds")
+        selected = artifact.parameters.get("selected_horizon_seconds")
+        earlier = selected < baseline if type(selected) is int and type(baseline) is int else None
+        gates.append(
+            gate(
+                "earlier_review",
+                "Earlier than Baseline",
+                earlier,
+                True,
+                "=",
+                earlier is True,
+                "boolean",
+            )
+        )
+        baseline_value = number("baseline_training_utility")
+        selected_value = number("selected_training_utility")
+        target_value = (
+            baseline_value + HOLD_TIMING_MINIMUM_UPLIFT if baseline_value is not None else None
+        )
+        gates.append(
+            gate(
+                "training_value",
+                "Training timing value",
+                selected_value,
+                target_value,
+                ">=",
+                selected_value is not None
+                and target_value is not None
+                and selected_value >= target_value,
+                "fraction",
+            )
+        )
     if skill == ChallengerSkill.EXIT and exit_context.is_contextual(artifact):
         specifications += (
             ("selected_training_uplift", "Training timing value", 0.01, ">=", "fraction"),
@@ -9109,18 +9573,15 @@ def _entry_family_proof_gates(
     if artifact is None:
         return []
     metrics = dict(artifact.metrics)
-    metrics["evidence_schema_current"] = bool(
-        metrics.get("evidence_schema_current")
-    ) and _entry_validation_current(artifact)
     if (
         artifact.model_family == StatisticalModelFamily.LINEAR
-        and "in_distribution_fraction" not in metrics
         and source is not None
         and artifact.version == f"{SKILL_ARTIFACT_VERSION_PREFIX}entry-{source.version}"
         and source.risk_mode == artifact.risk_mode
         and source.configuration_fingerprint == artifact.configuration_fingerprint
     ):
-        metrics["in_distribution_fraction"] = source.validation_in_distribution_fraction
+        metrics.setdefault("in_distribution_fraction", source.validation_in_distribution_fraction)
+        metrics.setdefault("baseline_top_return", source.baseline_top_mean_return)
 
     def number(name: str) -> float | None:
         value = metrics.get(name)
@@ -9134,6 +9595,7 @@ def _entry_family_proof_gates(
 
     naive = number("naive_rmse")
     baseline_rank = number("baseline_rank_fit")
+    baseline_top = number("baseline_top_return")
     specifications: list[tuple[str, str, float | None, str, str, str]] = [
         (
             "outcome_availability",
@@ -9186,8 +9648,31 @@ def _entry_family_proof_gates(
         ),
     ]
     gates = []
+    if not _entry_validation_current(artifact) or metrics.get("evidence_schema_current") is False:
+        gates.append(
+            {
+                "id": "entry_evidence_contract",
+                "label": "Current validation and economic proof",
+                "current": False,
+                "target": True,
+                "comparison": "=",
+                "unit": "boolean",
+                "state": "not_met",
+                "detail": "Preserved historical evidence requires a new compatible fit.",
+            }
+        )
     for name, label, target, comparison, unit, detail in specifications:
         current = number(name)
+        if name == "top_uplift":
+            # Compare exactly as both trainers do. Subtracting before comparison
+            # can reject equality. Old artifacts may retain only the difference.
+            if baseline_top is not None:
+                current = number("top_return")
+                target = baseline_top + ENTRY_MINIMUM_TOP_UPLIFT
+                label = "Top return vs Baseline plus required uplift"
+            elif current is not None and math.isclose(current, ENTRY_MINIMUM_TOP_UPLIFT):
+                current = None
+                detail = "Original Baseline operand unavailable at the rounding boundary."
         known = current is not None and target is not None
         passed = (
             current is not None
@@ -9228,7 +9713,7 @@ def _entry_family_proof_gates(
             }
         )
     # Reuse the existing policy check definitions, but do not coerce unknown/non-finite evidence.
-    for gate in _skill_qualification_gates(ChallengerSkill.ENTRY, artifact):
+    for gate in _skill_policy_gates(ChallengerSkill.ENTRY, artifact):
         gate = dict(gate)
         if gate["id"] != "entry_qualified":
             raw = gate["current"]
@@ -9360,7 +9845,7 @@ def _entry_qualification_gates(
     else:
         error_target = model.naive_rmse * (1 - ENTRY_MINIMUM_RMSE_RELATIVE_IMPROVEMENT)
         rank_target = max(0.10, model.baseline_correlation + 0.03)
-        top_uplift = model.learner_top_mean_return - model.baseline_top_mean_return
+        top_target = model.baseline_top_mean_return + ENTRY_MINIMUM_TOP_UPLIFT
         gates.extend(
             [
                 gate(
@@ -9405,11 +9890,11 @@ def _entry_qualification_gates(
                 ),
                 gate(
                     "top_uplift",
-                    "Top-group uplift",
-                    top_uplift,
-                    ENTRY_MINIMUM_TOP_UPLIFT,
+                    "Top return vs Baseline plus required uplift",
+                    model.learner_top_mean_return,
+                    top_target,
                     ">=",
-                    top_uplift >= ENTRY_MINIMUM_TOP_UPLIFT,
+                    model.learner_top_mean_return >= top_target,
                     "fraction",
                     "The challenger top group must improve on the Baseline top group.",
                 ),

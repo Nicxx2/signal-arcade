@@ -2163,6 +2163,7 @@ def test_policy_proof_is_unique_by_mint_and_disjoint_from_discovery_training(
         configuration_fingerprint=lambda: configuration,
     )
     now = datetime.now(UTC)
+    now -= timedelta(hours=4)
     mint = "repeat-across-seasons"
     state = make_state(mint)
 
@@ -2175,6 +2176,14 @@ def test_policy_proof_is_unique_by_mint_and_disjoint_from_discovery_training(
     )
     assert learner.register(first, state, live=True, evaluation_actionable=True)
     resolve_forward_primary(learner, mint, now + timedelta(seconds=300), 0.05)
+    original = policy_episode_for(learner, mint)
+    original.entry_cost_lamports = 1_000_000
+    original.entry_reserve_observed_at = original.entry_at
+    original.entry_route_event_id = "entry"
+    primary = original.checkpoints["300"]
+    primary.reserve_observed_at = primary.observed_at
+    primary.route_event_id = "quote"
+    primary.route_source = "pump_curve"
 
     second = make_decision(now + timedelta(hours=1), mint).model_copy(
         update={
@@ -2308,7 +2317,7 @@ def test_unquotable_primary_outcome_immediately_advances_health_governance(
     assert learner.register(make_decision(now, mint), make_state(mint), live=True)
     bad_route = make_state(mint)
     monkeypatch.setattr(
-        "signal_arcade.intelligence.learning.quote_sell",
+        "signal_arcade.intelligence.learning.quote_state",
         lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("unquotable")),
     )
     calls = {"govern": 0}

@@ -11,7 +11,7 @@ from test_ai_lab import FakeHttp, _decision
 from test_v1104_refresh import route_fixture
 
 
-@pytest.mark.parametrize("route", ["fresh", "stale", "empty_vault"])
+@pytest.mark.parametrize("route", ["fresh", "stale", "empty_vault", "retimed"])
 def test_critic_outcomes_preserve_fee_context_and_require_an_executable_route(settings, route):
     database = Database(settings.database_path)
     lab = AiDecisionLab(
@@ -23,7 +23,9 @@ def test_critic_outcomes_preserve_fee_context_and_require_an_executable_route(se
     )
     state, result, decoder, now = route_fixture()
     decision = _decision(now).model_copy(update={"mint": state.mint})
-    state = validated_learning_state(state, result, decoder, requested_at=now, observed_at=now)
+    state = validated_learning_state(
+        state, {**result, "slot": 100}, decoder, requested_at=now, observed_at=now
+    )
 
     async def assess():
         await lab.refresh_models()
@@ -37,8 +39,11 @@ def test_critic_outcomes_preserve_fee_context_and_require_an_executable_route(se
     )
     lab._track_pending(assessment)
     at = now + timedelta(minutes=5)
-    if route != "stale":
+    if route == "retimed":
+        # A new timestamp cannot refresh the underlying account proof.
         state.last_reserve_at = at
+    elif route != "stale":
+        state = validated_learning_state(state, result, decoder, requested_at=at, observed_at=at)
     if route == "empty_vault":
         state.real_quote_reserves = 0
     settings.network_fee_lamports = 10**12  # Cannot change an already frozen assessment.
@@ -53,6 +58,7 @@ def test_critic_outcomes_preserve_fee_context_and_require_an_executable_route(se
         if route == "fresh":
             assert saved.outcome_net_return is not None
             assert saved.outcome_route_snapshot["slot"] == 101
+            assert saved.outcome_route_snapshot["observed_at"] == at.isoformat()
         else:
             assert saved.outcome_net_return is None
             assert saved.outcome_missing_reason == "executable_exit_quote_unavailable"

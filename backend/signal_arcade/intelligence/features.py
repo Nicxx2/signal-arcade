@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
@@ -10,6 +10,7 @@ from threading import RLock
 from typing import Any
 
 from ..models import DataValue, EventKind, FeatureSnapshot, MarketEvent, Side
+from ..providers.pump import PUMP_AMM_PROGRAM, U64_MAX, pool_reserves
 from .activity import ACTIVITY_UNITS, ActivityMetric, activity_metrics
 
 LAMPORTS_PER_SOL = 1_000_000_000
@@ -76,6 +77,81 @@ class RollingTradeMetrics:
     volume_5m_sol: float
 
 
+class SwapPermissions:
+    """One GlobalConfig per PumpSwap program, independent of pool reserve updates."""
+
+    def __init__(self, restored: Any = None, save: Callable[[dict[str, Any]], None] | None = None):
+        self._save = save
+        self.slot = self.flags = self.buy_from = self.sell_from = 0
+        self.sell_resumed: datetime | None = None
+        if restored is not None:
+            try:
+                keys = ("slot", "flags", "buy_from", "sell_from")
+                if not all(type(restored[k]) is int and 0 <= restored[k] <= U64_MAX for k in keys):
+                    raise ValueError
+                slot, flags, buy, sell = (restored[k] for k in keys)
+                when = datetime.fromisoformat(restored["resumed"]) if sell else None
+                if flags & ~24 or max(buy, sell) > slot or (when and not when.tzinfo):
+                    raise ValueError
+                self.slot, self.flags, self.buy_from, self.sell_from, self.sell_resumed = (
+                    slot,
+                    flags,
+                    buy,
+                    sell,
+                    when,
+                )
+            except (ValueError, KeyError, TypeError):
+                self.flags = 24
+
+    def observe(self, slot: int, mask: int, at: datetime) -> None:
+        if not 0 < slot <= U64_MAX or slot < self.slot:
+            return
+        # A slot alone gives no ordering inside the block. Resolve conflicts conservatively.
+        mask = (mask & 24) | (self.flags if slot == self.slot else 0)
+        if self.flags == mask and (not mask or slot == self.slot):
+            self.slot = slot
+            return
+        released = self.flags & ~mask
+        if released & 8:
+            self.buy_from = slot
+        if released & 16:
+            self.sell_from = slot
+            self.sell_resumed = at
+        self.slot, self.flags = slot, mask
+        if self._save:
+            self._save(
+                dict(
+                    slot=slot,
+                    flags=mask,
+                    buy_from=self.buy_from,
+                    sell_from=self.sell_from,
+                    resumed=self.sell_resumed.isoformat() if self.sell_resumed else None,
+                )
+            )
+
+    def blocked(self, side: Side, reserve_slot: int) -> bool:
+        if side == Side.BUY:
+            return bool(self.flags & 8) or reserve_slot < self.buy_from
+        return bool(self.flags & 16) or reserve_slot < self.sell_from
+
+    def mark_blocked(self, marked_at: datetime | None) -> bool:
+        return bool(self.flags & 16) or bool(
+            self.sell_resumed and (not marked_at or marked_at <= self.sell_resumed)
+        )
+
+
+def swap_configuration(event: MarketEvent) -> bool:
+    return bool(
+        event.kind == EventKind.MARKET
+        and event.source == f"solana:{PUMP_AMM_PROGRAM}"
+        and event.payload.get("event_name") == "DisableEvent"
+        and event.signature
+        and event.slot
+        and type(event.payload.get("disable_buy")) is bool
+        and type(event.payload.get("disable_sell")) is bool
+    )
+
+
 @dataclass(slots=True)
 class TokenState:
     mint: str
@@ -99,6 +175,10 @@ class TokenState:
     last_reserve_at: datetime | None = None
     last_reserve_slot: int = 0
     reserve_source: str = ""
+    protocol_observation: bool = False
+    event_raw_quote: int | None = None
+    first_curve_slot: int | None = None
+    reserve_blocker: str | None = None
     reserve_audit: dict[str, Any] | None = None
     reserve_fee_components: tuple[int, ...] | None = None
     reserve_lp_fee_bps: int = 0
@@ -123,6 +203,15 @@ class TokenState:
     enrichment: dict[str, Any] = field(default_factory=dict)
     enrichment_times: dict[str, datetime] = field(default_factory=dict)
 
+    swap_permissions: SwapPermissions | None = field(default=None, compare=False, repr=False)
+
+    def swap_blocked(self, side: Side) -> bool:
+        return (
+            self.venue == "pump_swap"
+            and self.swap_permissions is not None
+            and self.swap_permissions.blocked(side, self.last_reserve_slot)
+        )
+
     def apply(self, event: MarketEvent) -> None:
         payload = event.payload
         # The live orchestrator rejects queue-order and slot regressions before this method. A
@@ -137,36 +226,34 @@ class TokenState:
             )
             if observed_at is not None
         )
-        reserve_observed = any(
-            _number(payload, key) > 0
-            for key in (
-                "virtual_token_reserves",
-                "virtualTokenReserves",
-                "virtual_sol_reserves",
-                "virtualSolReserves",
-                "virtual_quote_reserves",
-                "virtualQuoteReserves",
-                "pool_base_token_reserves",
-                "poolBaseTokenReserves",
-                "pool_base_amount",
-                "poolBaseAmount",
-                "base_reserves_after",
-                "baseReservesAfter",
-                "pool_quote_token_reserves",
-                "poolQuoteTokenReserves",
-                "pool_quote_amount",
-                "poolQuoteAmount",
-                "real_quote_reserves_after",
-                "realQuoteReservesAfter",
+        is_amm = "pAMMBay6" in event.source or str(payload.get("event_name", "")).lower() in {
+            "buyevent",
+            "sellevent",
+            "createpoolevent",
+        }
+        if (
+            (event.slot and event.slot < max(self.last_slot, self.last_reserve_slot))
+            or (
+                event.slot
+                and event.slot == max(self.last_slot, self.last_reserve_slot)
+                and event.received_at < effective_at
             )
-        )
+            or event.event_id == self.last_event_id
+            or (self.venue == "pump_swap" and self.route_verified and not is_amm)
+            or (event.mint and event.mint != self.mint)
+        ):
+            return
+        # Sweeps preserve price and cover. Post-completion legs remain transaction
+        # evidence only. None of these can renew a route or change its identity.
+        if event.kind == EventKind.MARKET and (
+            payload.get("event_name")
+            in {"PostCompleteBuyEvent", "SweepPoolFeeEvent", "SweepBondingCurveFeeEvent"}
+            or (payload.get("pool") and payload["pool"] != self.pool_address)
+        ):
+            return
         if event.kind != EventKind.MARKET:
             self.last_event_at = effective_at
             self.last_event_id = event.event_id
-        if reserve_observed:
-            self.reserve_audit = None
-            self.reserve_fee_components = None
-            self.reserve_lp_fee_bps = 0
         self.last_slot = max(self.last_slot, event.slot or 0)
         self.sources.add(event.source)
         curve = _value(payload, "bonding_curve", "bondingCurve")
@@ -192,7 +279,7 @@ class TokenState:
             "coinCreator",
             "creator",
         )
-        if isinstance(latest_creator, str):
+        if isinstance(latest_creator, str) and event.kind == EventKind.MARKET:
             self.creator = latest_creator
         if event.kind == EventKind.CREATE:
             name = _bounded_display_text(_value(payload, "name"), 100)
@@ -217,7 +304,7 @@ class TokenState:
             timestamp = _number(payload, "timestamp")
             self.created_at = (
                 datetime.fromtimestamp(timestamp, UTC)
-                if timestamp > 1_500_000_000
+                if 1_500_000_000 < timestamp < 253402300800
                 else effective_at
             )
             self.token_total_supply = _number(
@@ -225,21 +312,48 @@ class TokenState:
             )
         if event.kind in {EventKind.COMPLETE, EventKind.MIGRATE}:
             self.complete = True
-        is_amm = "pAMMBay6" in event.source or str(payload.get("event_name", "")).lower() in {
-            "buyevent",
-            "sellevent",
-            "createpoolevent",
-        }
-        route_regression = self.venue == "pump_swap" and self.route_verified and not is_amm
         if is_amm:
             self.venue = "pump_swap"
             pool = _value(payload, "pool")
             if isinstance(pool, str) and pool != self.pool_address:
                 self.pool_address = pool
+                self.pool_base_token_account = self.pool_quote_token_account = ""
                 self.route_verified = False
+                self._clear_provenance()
                 if isinstance(quote_mint, str):
                     self.quote_mint = quote_mint
-            pool_base = _number(
+        self._observe_reserves(event, effective_at, is_amm)
+        # A reported trade can establish activity without establishing new depth.
+        if event.kind == EventKind.TRADE:
+            if isinstance(latest_creator, str) and self.last_reserve_event_id == event.event_id:
+                self.creator = latest_creator
+            self._apply_trade(event, effective_at=effective_at)
+
+    def _clear_provenance(self) -> None:
+        self.reserve_fee_components = None
+        self.reserve_lp_fee_bps = self.fee_bps = 0
+        self.reserve_audit = None
+        self.event_raw_quote = None
+
+    def _observe_reserves(self, event: MarketEvent, at: datetime, is_amm: bool) -> None:
+        """Publish a complete pair or block use of the previous observation."""
+        payload = event.payload
+        name = payload.get("event_name")
+        wire = "_remaining_bytes" in payload
+        if event.kind == EventKind.MARKET and name not in {
+            "DepositEvent",
+            "WithdrawEvent",
+            "BoostBuyAndBurnEvent",
+        }:
+            if isinstance(name, str) and ("Creator" in name or "Cto" in name):
+                self._clear_provenance()
+                self.reserve_blocker = "creator_terms_changed"
+            return
+        if event.kind in {EventKind.COMPLETE, EventKind.MIGRATE}:
+            self.reserve_blocker = "migration_route_unconfirmed"
+            return
+        if is_amm:
+            base = _value(
                 payload,
                 "pool_base_token_reserves",
                 "poolBaseTokenReserves",
@@ -248,7 +362,7 @@ class TokenState:
                 "base_reserves_after",
                 "baseReservesAfter",
             )
-            pool_quote = _number(
+            raw = _value(
                 payload,
                 "pool_quote_token_reserves",
                 "poolQuoteTokenReserves",
@@ -257,28 +371,72 @@ class TokenState:
                 "real_quote_reserves_after",
                 "realQuoteReservesAfter",
             )
-            pool_quote_observed = _value(
+            adjustment = _value(payload, "virtual_quote_reserves", "virtualQuoteReserves")
+            if adjustment is None and event.kind == EventKind.MARKET and (wire or event.slot):
+                self.reserve_blocker = "missing_signed_adjustment"
+                return
+            # Legacy observations may describe raw amounts. They do not prove
+            # executable depth in the absence of signed adjustment evidence.
+            if adjustment is None:
+                adjustment = 0
+            if type(raw) is not int or not 0 <= raw <= U64_MAX or type(adjustment) is not int:
+                self.reserve_blocker = "invalid_pool_reserves"
+                return
+            effective = raw + adjustment
+            inventory = base
+            cover = None
+            if event.kind == EventKind.CREATE or (
+                event.kind == EventKind.MARKET and not wire and event.slot is None
+            ):
+                cover = raw
+            elif (
+                payload.get("can_boost") is False
+                and adjustment <= 0
+                and "virtual_quote_reserves" in payload
+            ):
+                # With no boost the signed value equals minus all pending fees.
+                cover = effective
+        else:
+            base = _value(payload, "virtual_token_reserves", "virtualTokenReserves")
+            effective = _value(
                 payload,
-                "pool_quote_token_reserves",
-                "poolQuoteTokenReserves",
-                "pool_quote_amount",
-                "poolQuoteAmount",
-                "real_quote_reserves_after",
-                "realQuoteReservesAfter",
+                "virtual_quote_reserves",
+                "virtualQuoteReserves",
+                "virtual_sol_reserves",
+                "virtualSolReserves",
             )
-            virtual_quote = _number(payload, "virtual_quote_reserves", "virtualQuoteReserves")
-            if pool_base > 0:
-                self.virtual_token_reserves = pool_base
-                self.real_token_reserves = pool_base
-                if self.initial_real_token_reserves == 0:
-                    self.initial_real_token_reserves = pool_base
-            if pool_quote > 0:
-                self.virtual_quote_reserves = max(1, pool_quote + virtual_quote)
-            if pool_quote_observed is not None and pool_quote >= 0:
-                self.real_quote_reserves = pool_quote
-        # Buyback/cashback fields describe redistribution of other fees; charging them again as
-        # a percentage of gross output substantially understates a PumpSwap sell.
-        fee_keys = (
+            inventory = _value(payload, "real_token_reserves", "realTokenReserves")
+            cover = _value(
+                payload,
+                "real_quote_reserves",
+                "realQuoteReserves",
+                "real_sol_reserves",
+                "realSolReserves",
+            )
+            # Slotless non-chain integrations can supply activity separately
+            # from an external reserve view. Leave that view and its clock alone.
+            if (
+                event.slot is None
+                and not wire
+                and not event.source.startswith("solana:")
+                and base is effective is inventory is cover is None
+            ):
+                return
+        if (
+            type(base) is not int
+            or not 0 < base <= U64_MAX
+            or type(effective) is not int
+            or not 0 < effective <= U64_MAX
+            or (
+                inventory is not None
+                and (type(inventory) is not int or not 0 <= inventory <= U64_MAX)
+            )
+            or (cover is not None and (type(cover) is not int or not 0 <= cover <= U64_MAX))
+        ):
+            self.reserve_blocker = "incomplete_or_invalid_depth"
+            return
+        # Cashback, buyback, holder rewards and block0_fee are already included.
+        keys = (
             (
                 ("lp_fee_basis_points", "lpFeeBasisPoints"),
                 ("protocol_fee_basis_points", "protocolFeeBasisPoints"),
@@ -290,68 +448,48 @@ class TokenState:
                 ("creator_fee_basis_points", "creatorFeeBasisPoints"),
             )
         )
-        observed_fee_bps = sum(_number(payload, *keys) for keys in fee_keys)
-        if not route_regression and 0 < observed_fee_bps <= 5_000:
-            self.fee_bps = observed_fee_bps
-        if not is_amm and not route_regression:
-            self.virtual_token_reserves = _number(
-                payload,
-                "virtual_token_reserves",
-                "virtualTokenReserves",
-                default=self.virtual_token_reserves,
-            )
-            self.virtual_quote_reserves = _number(
-                payload,
-                "virtual_sol_reserves",
-                "virtualSolReserves",
-                "virtual_quote_reserves",
-                "virtualQuoteReserves",
-                default=self.virtual_quote_reserves,
-            )
-            real_quote_observed = _value(
-                payload,
-                "real_quote_reserves",
-                "realQuoteReserves",
-                "real_sol_reserves",
-                "realSolReserves",
-            )
-            if real_quote_observed is not None:
-                real_quote = _number(
-                    payload,
-                    "real_quote_reserves",
-                    "realQuoteReserves",
-                    "real_sol_reserves",
-                    "realSolReserves",
-                    default=-1,
-                )
-                if real_quote >= 0:
-                    self.real_quote_reserves = real_quote
-        if not route_regression:
-            self.real_token_reserves = _number(
-                payload,
-                "real_token_reserves",
-                "realTokenReserves",
-                default=self.real_token_reserves,
-            )
-        if self.initial_real_token_reserves == 0 and self.real_token_reserves > 0:
+        rates = tuple(_value(payload, *pair) for pair in keys)
+        blocker = None
+        self._clear_provenance()
+        if all(type(rate) is int and 0 <= rate <= 5000 for rate in rates) and sum(rates) <= 5000:
+            components = rates if is_amm else (0, *rates)
+            self.reserve_fee_components = components
+            self.reserve_lp_fee_bps = components[0]
+            self.fee_bps = sum(components)
+        elif wire or any(rate is not None for rate in rates):
+            blocker = "fee_evidence_unavailable"
+        if is_amm and (cover is None or event.kind == EventKind.MARKET):
+            blocker = "spendable_quote_unknown"
+        elif payload.get("quote_transfer_fee") or payload.get("block0_fee"):
+            blocker = "unsupported_trade_fee_context"
+        elif wire and (inventory is None or cover is None):
+            blocker = "incomplete_reserves"
+        elif wire and not event.slot:
+            blocker = "missing_reserve_slot"
+        self.protocol_observation = wire or event.source.startswith("solana:")
+        if self.protocol_observation:
+            if is_amm:
+                self.event_raw_quote = raw
+            elif event.slot:
+                # A first trade may be by the exempt signer. Its zero tax does
+                # not establish the rate for a different trader in this slot.
+                self.first_curve_slot = self.first_curve_slot or event.slot
+                if event.slot <= self.first_curve_slot and "block0_fee" in payload:
+                    blocker = blocker or "creation_tax_unresolved"
+            if payload.get("ix_name") == "multi_hop_swap":
+                blocker = "unsupported_multi_hop_fees"
+        self.reserve_blocker = blocker
+        self.virtual_token_reserves = base
+        self.virtual_quote_reserves = effective
+        self.real_quote_reserves = cover
+        self.real_token_reserves = inventory if inventory is not None else 0
+        if self.initial_real_token_reserves == 0:
             self.initial_real_token_reserves = self.real_token_reserves
-        if (
-            not route_regression
-            and reserve_observed
-            and self.virtual_token_reserves > 0
-            and self.virtual_quote_reserves > 0
-        ):
-            self.last_reserve_at = (
-                max(self.last_reserve_at, effective_at)
-                if self.last_reserve_at is not None
-                else effective_at
-            )
-            self.last_reserve_slot = max(self.last_reserve_slot, event.slot or 0)
-            self.reserve_source = event.source
-            self.last_reserve_event_id = event.event_id
-            self.last_reserve_signature = event.signature
-        if event.kind == EventKind.TRADE and not route_regression:
-            self._apply_trade(event, effective_at=effective_at)
+        self.last_reserve_at = at
+        self.last_reserve_slot = max(self.last_reserve_slot, event.slot or 0)
+        self.reserve_source = event.source
+        self.last_reserve_event_id = event.event_id
+        self.last_reserve_signature = event.signature
 
     def _apply_trade(self, event: MarketEvent, *, effective_at: datetime) -> None:
         payload = event.payload
@@ -374,7 +512,7 @@ class TokenState:
             "quote_amount_in" if side == Side.BUY else "quote_amount_out",
             "quoteAmountIn" if side == Side.BUY else "quoteAmountOut",
         )
-        price = self.price_sol
+        price = self.price_sol if self.reserve_blocker is None else 0.0
         if token_units > 0 and quote_lamports > 0:
             price = (quote_lamports / LAMPORTS_PER_SOL) / (token_units / PUMP_TOKEN_DECIMALS)
         # Every trade-derived feature uses at most five minutes. Keep the inclusive boundary
@@ -411,6 +549,7 @@ class TokenState:
 class FeatureEngine:
     def __init__(self, *, stale_market_seconds: int = 20) -> None:
         self.tokens: dict[str, TokenState] = {}
+        self.swap_permissions = SwapPermissions()
         self.stale_market_seconds = stale_market_seconds
         # UI snapshots are assembled in a worker thread so large database reads cannot
         # stall the market event loop. Protect the in-memory feature state while that
@@ -419,12 +558,20 @@ class FeatureEngine:
 
     def apply(self, event: MarketEvent) -> TokenState | None:
         with self._lock:
+            if swap_configuration(event):
+                mask = 8 * event.payload["disable_buy"] + 16 * event.payload["disable_sell"]
+                self.swap_permissions.observe(event.slot or 0, mask, event.received_at)
+                return None
             mint = event.mint
             if not mint:
                 return None
             state = self.tokens.get(mint)
             if state is None:
-                state = TokenState(mint=mint)
+                # A maintenance log can have no associated market activity. Such
+                # tokens have no last_event_at and could otherwise evade pruning.
+                if event.kind == EventKind.MARKET:
+                    return None
+                state = TokenState(mint=mint, swap_permissions=self.swap_permissions)
                 self.tokens[mint] = state
             event_is_amm = "pAMMBay6" in event.source or str(
                 event.payload.get("event_name", "")
@@ -571,15 +718,23 @@ class FeatureEngine:
                 default=-1,
             )
             quote_mint = values.get("quote_mint")
-            if virtual_token <= 0 or virtual_quote <= 0 or real_token < 0:
+            if (
+                not 0 < virtual_token <= U64_MAX
+                or not 0 < virtual_quote <= U64_MAX
+                or not 0 <= real_token <= U64_MAX
+                or not 0 <= real_quote <= U64_MAX
+                or "real_token_reserves" not in values
+                or slot <= 0
+            ):
                 return False
             if isinstance(quote_mint, str) and quote_mint != state.quote_mint:
                 return False
             state.virtual_token_reserves = virtual_token
             state.virtual_quote_reserves = virtual_quote
             state.real_token_reserves = real_token
-            if real_quote >= 0:
-                state.real_quote_reserves = real_quote
+            state.real_quote_reserves = real_quote
+            state._clear_provenance()
+            state.reserve_blocker = "fee_evidence_unavailable"
             state.token_total_supply = max(
                 state.token_total_supply,
                 _number(values, "token_total_supply"),
@@ -608,6 +763,10 @@ class FeatureEngine:
                 or snapshot.reserve_audit is None
             ):
                 return False
+            if snapshot.swap_permissions is not None and snapshot.last_reserve_at:
+                proof = snapshot.swap_permissions
+                self.swap_permissions.observe(proof.slot, proof.flags, snapshot.last_reserve_at)
+                state.swap_permissions = self.swap_permissions
             for name in (
                 "virtual_token_reserves",
                 "virtual_quote_reserves",
@@ -617,9 +776,13 @@ class FeatureEngine:
                 # This also repairs older snapshots that incorrectly verified a cached quote.
                 "quote_mint",
                 "route_verified",
+                "creator",
+                "reserve_blocker",
                 "fee_bps",
                 "reserve_fee_components",
                 "reserve_lp_fee_bps",
+                "protocol_observation",
+                "event_raw_quote",
                 "reserve_audit",
                 "last_reserve_at",
                 "last_reserve_slot",
@@ -640,6 +803,8 @@ class FeatureEngine:
         base_amount: int,
         quote_amount: int,
         virtual_quote_reserves: int,
+        protocol_fees: int = 0,
+        creator_fees: int = 0,
         slot: int,
         at: datetime,
         observation_id: str,
@@ -656,15 +821,25 @@ class FeatureEngine:
                 or not observation_id
                 or slot < max(state.last_slot, state.last_reserve_slot)
                 or (state.last_reserve_slot > 0 and slot <= state.last_reserve_slot)
-                or base_amount <= 0
-                or quote_amount < 0
-                or virtual_quote_reserves < 0
+                or type(base_amount) is not int
+                or not 0 < base_amount <= U64_MAX
+                or slot <= 0
             ):
                 return False
+            try:
+                price, cover = pool_reserves(
+                    quote_amount, virtual_quote_reserves, protocol_fees, creator_fees
+                )
+            except ValueError:
+                return False
+            if not price or not cover:
+                return False
+            state._clear_provenance()
+            state.reserve_blocker = "fee_evidence_unavailable"
             state.virtual_token_reserves = base_amount
             state.real_token_reserves = base_amount
-            state.virtual_quote_reserves = max(1, quote_amount + virtual_quote_reserves)
-            state.real_quote_reserves = quote_amount
+            state.virtual_quote_reserves = price
+            state.real_quote_reserves = cover
             if state.initial_real_token_reserves == 0:
                 state.initial_real_token_reserves = base_amount
             state.last_reserve_at = max(state.last_reserve_at, at) if state.last_reserve_at else at
@@ -722,7 +897,11 @@ class FeatureEngine:
         )
 
         hard_flags: list[str] = []
-        if state.virtual_token_reserves <= 0 or state.virtual_quote_reserves <= 0:
+        if (
+            state.reserve_blocker
+            or state.virtual_token_reserves <= 0
+            or state.virtual_quote_reserves <= 0
+        ):
             hard_flags.append("missing_curve_reserves")
         if route_freshness > self.stale_market_seconds:
             hard_flags.append("stale_market_data")
@@ -931,11 +1110,15 @@ class FeatureEngine:
                 "name_and_symbol_not_observed" if state.identity_source == "unavailable" else None
             ),
         )
+        fee_observed = state.reserve_fee_components is not None or state.fee_bps > 0
         put(
             "observed_fee_bps",
-            state.fee_bps or None,
+            state.fee_bps if fee_observed else None,
             "basis_points",
-            missing_reason=None if state.fee_bps else "not_observed_yet",
+            source_list=reserve_sources,
+            item_freshness=reserve_freshness,
+            item_as_of=reserve_at,
+            missing_reason=None if fee_observed else "not_observed_yet",
         )
         put("complete", state.complete, "boolean")
         put("quote_mint", state.quote_mint, "address")
