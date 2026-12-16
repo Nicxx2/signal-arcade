@@ -89,7 +89,7 @@ class AnchorEventDecoder:
         self, line: str, expected_program: str | None = None
     ) -> tuple[str, str, dict[str, Any]] | None:
         marker = "Program data: "
-        if marker not in line:
+        if not line.startswith(marker):
             return None
         encoded = line.split(marker, 1)[1].strip()
         try:
@@ -116,10 +116,14 @@ class AnchorEventDecoder:
         try:
             for field in event.get("fields", []):
                 values[field["name"]] = self._read(cursor, field["type"], types)
+            self._read_event_tail(str(event["name"]), cursor, values)
         except (DecodeError, KeyError, TypeError, ValueError, struct.error):
             return None
         values["_remaining_bytes"] = len(cursor.data) - cursor.offset
         return program, str(event["name"]), values
+
+    def _read_event_tail(self, name: str, cursor: _Cursor, values: dict[str, Any]) -> None:
+        """Leave trailing bytes opaque unless a protocol adapter recognises them."""
 
     def decode_account(
         self,

@@ -16,6 +16,23 @@ from test_participation_progression import (
 NOW = datetime(2026, 9, 13, 10, tzinfo=UTC)
 
 
+def supply_economic_proof(row):
+    # The governance fixture supplies targets. Economic display also needs the
+    # original price observations and the matching 1x proceeds.
+    row.entry_reserve_observed_at = row.entry_at
+    row.entry_route_event_id = row.episode_id
+    for key, point in row.checkpoints.items():
+        anchor = row.size_trials["1"].checkpoints[key]
+        point.exit_value_lamports = anchor.exit_value_lamports
+        point.net_return = (
+            point.exit_value_lamports - row.entry_cost_lamports
+        ) / row.entry_cost_lamports
+        for sample in [point, *(t.checkpoints[key] for t in row.size_trials.values())]:
+            sample.route_source = "pump_curve"
+            sample.route_event_id = f"{row.mint}-{key}"
+            sample.reserve_observed_at = sample.observed_at
+
+
 def rows_for(skills=("sizing",), count=30):
     versions = {s: f"champion-{s}" for s in skills}
     rows = []
@@ -23,6 +40,11 @@ def rows_for(skills=("sizing",), count=30):
         at = NOW - timedelta(hours=3) + timedelta(seconds=index)
         row = LearningEvidenceEpisode(
             episode_id=f"episode-{index}",
+            decision_id=f"decision-{index}",
+            entry_cost_lamports=1000,
+            token_units=1000,
+            entry_route_event_id=f"entry-{index}",
+            entry_reserve_observed_at=at,
             idempotency_key=f"key-{index}",
             trajectory_key=f"trajectory-{index}",
             mint=f"mint-{index}",
@@ -45,7 +67,11 @@ def rows_for(skills=("sizing",), count=30):
             row.checkpoints[str(h)] = LearningCheckpoint(
                 horizon_seconds=h,
                 observed_at=at + timedelta(seconds=h),
-                net_return=retained - 1,
+                net_return=(int(1000 * retained) - 1000) / 1000,
+                exit_value_lamports=int(1000 * retained),
+                route_source="pump_curve",
+                route_event_id=f"quote-{index}-{h}",
+                reserve_observed_at=at + timedelta(seconds=h),
             )
         for multiplier in (0.5, 1, 1.5, 2):
             cost = int(multiplier * 1000)
@@ -61,6 +87,9 @@ def rows_for(skills=("sizing",), count=30):
                     horizon_seconds=h,
                     observed_at=at + timedelta(seconds=h),
                     exit_value_lamports=int(cost * retained),
+                    route_source="pump_curve",
+                    route_event_id=f"quote-{index}-{h}",
+                    reserve_observed_at=at + timedelta(seconds=h),
                 )
             row.size_trials[f"{multiplier:g}"] = trial
         for skill, version in versions.items():
@@ -289,6 +318,7 @@ def test_real_policy_receipts_share_status_population_without_changing_authority
     latest = max(row.created_at for row in rows) + timedelta(hours=1)
     for row in rows:
         row.season_profile_fingerprint = "profile"
+        supply_economic_proof(row)
     season_id = rows[-1].season_id
     assert season_id
 
@@ -382,6 +412,7 @@ def test_restart_rebuilds_same_view_and_reactivation_starts_fresh(
     at = max(row.created_at for row in rows) + timedelta(hours=1)
     for row in rows:
         row.season_profile_fingerprint = "profile"
+        supply_economic_proof(row)
         database.save_learning_evidence_episode(row)
     context = (rows[-1].season_id, "profile", 600)
 

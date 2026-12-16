@@ -1,4 +1,4 @@
-"""Pure reserve validation shared by learning collection and the position watchdog."""
+"""Reserve validation shared by learning collection and the position watchdog."""
 
 from __future__ import annotations
 
@@ -12,54 +12,16 @@ from solders.pubkey import Pubkey
 
 from ..providers.anchor import AnchorEventDecoder
 from ..providers.http import SPL_TOKEN_PROGRAM, TOKEN_2022_PROGRAM, HttpProviders
+from ..providers.pump import CURRENT_RECIPE, U64_MAX, creation_tax, pool_reserves
+from ..providers.pump import ReserveRefreshRejected as ReserveRefreshRejected
+from ..providers.pump import decode_account as _decoded
 from ..providers.solana import PUMP_AMM_PROGRAM, PUMP_PROGRAM, SolanaLogProvider
-from .features import NATIVE_SOL_MINT, WRAPPED_SOL_MINT, TokenState
+from .features import NATIVE_SOL_MINT, WRAPPED_SOL_MINT, SwapPermissions, TokenState
 
 FEE_PROGRAM = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
 RESERVE_PROOF_VERSION = "learning-account-snapshot-v2"
 # Official holder-rewards contract; the fee amounts and trade interfaces are unchanged.
 RESERVE_ACCOUNT_RECIPE = "f216b6724c6ede79d7cef9ce210b741f7e17e93b"
-
-# Appended account fields from pump-rust-client 0.1.13 (published 2026-09-09).
-# Its archive SHA-256 and independent account definitions are retained in
-# tests/fixtures/pump_rust_account_contract_0_1_13.json. Keep the stream IDLs pinned:
-# replacing them would also change historical CreateEvent/CreatePoolEvent decoding.
-_ACCOUNT_EXTENSIONS = {
-    "FeeConfig": "<QQQ",
-    "Global": "<BQ",
-    "GlobalConfig": "<BQ",
-    "BondingCurve": "<QB",
-    "Pool": "<QB",
-}
-
-
-class ReserveRefreshRejected(ValueError):
-    def __init__(
-        self,
-        reason: str,
-        *,
-        account_type: str | None = None,
-        layout: dict[str, int | str] | None = None,
-    ) -> None:
-        super().__init__(reason)
-        # Diagnostic context only: keep the existing reason and acceptance rules intact.
-        self.account_type = account_type
-        self.layout = dict(layout) if layout is not None else None
-
-
-def _layout_details(raw: bytes, reviewed_bytes: int | None = None) -> dict[str, int | str]:
-    # Do not retain account bodies or hash arbitrarily large RPC data on the market boundary.
-    # The explicit sample length distinguishes a full-account digest from a bounded prefix.
-    sample = raw[:4096]
-    details: dict[str, int | str] = {
-        "account_bytes": len(raw),
-        "sample_bytes": len(sample),
-        "sample_sha256": hashlib.sha256(sample).hexdigest(),
-    }
-    if reviewed_bytes is not None:
-        details["reviewed_bytes"] = reviewed_bytes
-        details["unreviewed_bytes"] = max(0, len(raw) - reviewed_bytes)
-    return details
 
 
 def pda(program: str, *seeds: bytes) -> str:
@@ -75,6 +37,15 @@ def route_identity(state: TokenState) -> tuple[str, ...]:
         state.pool_base_token_account,
         state.pool_quote_token_account,
         state.quote_mint,
+    )
+
+
+def curve_vault(state: TokenState, token_program: str) -> str:
+    return pda(
+        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+        bytes(Pubkey.from_string(state.curve_address)),
+        bytes(Pubkey.from_string(token_program)),
+        bytes(Pubkey.from_string(state.mint)),
     )
 
 
@@ -112,102 +83,6 @@ def _account(accounts: dict[str, Any], address: str, owner: str) -> dict[str, An
     if not isinstance(account.get("raw"), bytes) or account.get("executable", False):
         raise ReserveRefreshRejected("invalid_account_data")
     return account
-
-
-def _decoded(
-    decoder: AnchorEventDecoder,
-    account: dict[str, Any],
-    program: str,
-    name: str,
-) -> dict[str, Any]:
-    result = decoder.decode_account(account["raw"], expected_program=program, expected_name=name)
-    if result is None:
-        raise ReserveRefreshRejected(
-            "unsupported_account_layout", account_type=name, layout=_layout_details(account["raw"])
-        )
-    values = result[2]
-    remaining = int(values.get("_remaining_bytes", 0))
-    tail = account["raw"][-remaining:] if remaining else b""
-    layout = _ACCOUNT_EXTENSIONS.get(name)
-    reviewed_bytes = len(account["raw"]) - remaining
-    if layout is not None:
-        size = struct.calcsize(layout)
-        if tail:
-            reviewed_bytes += size
-        # Exact legacy prefixes have no appended fields. Do not zero-pad a partially
-        # received extension, even when its bytes happen to be zero.
-        if tail and len(tail) < size:
-            raise ReserveRefreshRejected(
-                "unsupported_account_layout",
-                account_type=name,
-                layout=_layout_details(account["raw"], reviewed_bytes),
-            )
-        extension = struct.unpack(layout, tail[:size] if tail else bytes(size))
-        if name == "FeeConfig":
-            values["exotic_flat_fees"] = dict(
-                zip(("lp_fee_bps", "protocol_fee_bps", "creator_fee_bps"), extension, strict=True)
-            )
-        elif name in {"Global", "GlobalConfig"}:
-            if extension[0] not in (0, 1):
-                raise ReserveRefreshRejected(
-                    "unsupported_account_layout",
-                    account_type=name,
-                    layout=_layout_details(account["raw"], reviewed_bytes),
-                )
-            values["creator_fee_configurable"] = bool(extension[0])
-            values["max_configurable_creator_fee_bps"] = extension[1]
-        else:
-            if extension[1] not in (0, 1):
-                raise ReserveRefreshRejected(
-                    "unsupported_account_layout",
-                    account_type=name,
-                    layout=_layout_details(account["raw"], reviewed_bytes),
-                )
-            values["creator_fee_bps"] = extension[0]
-            values["can_edit_creator_fee"] = bool(extension[1])
-        tail = tail[size:]
-    if name == "Global":
-        values["holder_reward_claim_authority"] = NATIVE_SOL_MINT
-        values["is_holder_reward_enabled"] = False
-        if len(tail) >= 33:
-            reviewed_bytes += 33
-            if tail[32] not in (0, 1):
-                raise ReserveRefreshRejected(
-                    "unsupported_account_layout",
-                    account_type=name,
-                    layout=_layout_details(account["raw"], reviewed_bytes),
-                )
-            values["holder_reward_claim_authority"] = str(Pubkey.from_bytes(tail[:32]))
-            values["is_holder_reward_enabled"] = bool(tail[32])
-            tail = tail[33:]
-        elif any(tail):
-            # Preserve legacy zero allocation padding, but never complete a partially
-            # received authority with invented bytes or a default enabled flag.
-            raise ReserveRefreshRejected(
-                "unsupported_account_layout",
-                account_type=name,
-                layout=_layout_details(account["raw"], reviewed_bytes + 33),
-            )
-    elif name in {"BondingCurve", "Pool"}:
-        values["is_holder_reward"] = False
-        if tail:
-            reviewed_bytes += 1
-            if tail[0] not in (0, 1):
-                raise ReserveRefreshRejected(
-                    "unsupported_account_layout",
-                    account_type=name,
-                    layout=_layout_details(account["raw"], reviewed_bytes),
-                )
-            values["is_holder_reward"] = bool(tail[0])
-            tail = tail[1:]
-    if any(tail):
-        raise ReserveRefreshRejected(
-            "unreviewed_account_extension",
-            account_type=name,
-            layout=_layout_details(account["raw"], reviewed_bytes),
-        )
-    values["_remaining_bytes"] = len(tail)
-    return values
 
 
 def _vault(account: dict[str, Any], mint: str, authority: str) -> int:
@@ -281,10 +156,12 @@ def validated_learning_state(
     allow_empty: bool = False,
 ) -> TokenState:
     """Return a separate reserve view after validating the entire same-slot account set."""
-    slot = int(result.get("slot") or 0)
+    slot = result.get("slot")
     if (
-        slot <= 0
-        or slot < max(original.last_slot, original.last_reserve_slot)
+        type(slot) is not int
+        or not 0 < slot <= U64_MAX
+        or slot <= original.last_reserve_slot
+        or slot < original.last_slot
         or not 0 <= (observed_at - requested_at).total_seconds() <= 8
         or any(
             at is not None and at > observed_at
@@ -316,7 +193,13 @@ def validated_learning_state(
         program,
         "Global" if original.venue == "pump_curve" else "GlobalConfig",
     )
-    state = replace(original)
+    state = replace(original, reserve_blocker=None, last_reserve_signature=None)
+    if program == PUMP_AMM_PROGRAM:
+        # The canonical program account is independently authoritative even if this
+        # particular pool later fails validation. No price update changes these bits.
+        state.swap_permissions = original.swap_permissions or SwapPermissions()
+        state.swap_permissions.observe(slot, global_values["disable_flags"], observed_at)
+    evidence: dict[str, Any] = {}
     creator: str
     coin_creator_fee_bps: int
     canonical = True
@@ -329,10 +212,62 @@ def validated_learning_state(
             program,
             "BondingCurve",
         )
-        if curve["complete"]:
+        if curve["complete"] or original.complete:
             raise ReserveRefreshRejected("curve_migrated")
         if curve.get("quote_mint") not in {NATIVE_SOL_MINT, WRAPPED_SOL_MINT}:
             raise ReserveRefreshRejected("unsupported_quote_mint")
+        created = curve.get("created_at_slot", 0)
+        if created > slot:
+            raise ReserveRefreshRejected("future_creation_slot")
+        creation_tax(slot=slot, created=created, tax=global_values.get("block0_tax_bps"))
+        evidence["creation"] = (
+            "historical" if not created else "later_slot" if created < slot else "zero_rate"
+        )
+        evidence["is_cashback_coin"] = curve["is_cashback_coin"]
+        # Accept inventory only from the same atomic response. Never infer it
+        # from supply or open another request for a hypothetical crossing.
+        if (
+            len(accounts) > len(addresses)
+            and (vault := curve_vault(original, safety["owner"])) in accounts
+        ):
+            balance = _vault(
+                _account(accounts, vault, safety["owner"]), original.mint, original.curve_address
+            )
+            if balance < curve["real_token_reserves"] or balance > mint_supply:
+                raise ReserveRefreshRejected("invalid_curve_balance")
+            addresses.append(vault)
+            evidence["curve_balance"] = balance
+            evidence["migration_fee"] = global_values["pool_migration_fee"]
+        if curve.get("post_complete_base_out") or curve.get("post_complete_quote_in"):
+            raise ReserveRefreshRejected("inconsistent_completion")
+        if "block0_tax_bps" in global_values:
+            evidence.update(
+                {
+                    k: global_values[k]
+                    for k in (
+                        "block0_tax_bps",
+                        "max_curve_depth",
+                        "min_configurable_creator_fee_bps",
+                    )
+                }
+            )
+        if "protocol_fees" in curve:
+            evidence.update(protocol_fees=curve["protocol_fees"], creator_fee=curve["creator_fee"])
+        if "created_at_slot" in curve:
+            evidence.update(
+                {
+                    k: curve[k]
+                    for k in (
+                        "created_at_slot",
+                        "tax_exempt_creator",
+                        "depth",
+                        "initial_virtual_quote_reserves",
+                        "creator_fee",
+                        "protocol_fees",
+                    )
+                }
+            )
+        state.quote_mint = curve["quote_mint"]
         mayhem = bool(curve.get("is_mayhem_mode"))
         holder_reward = bool(curve["is_holder_reward"])
         state.virtual_token_reserves = int(curve["virtual_token_reserves"])
@@ -372,6 +307,7 @@ def validated_learning_state(
             or pool["pool_quote_token_account"] != original.pool_quote_token_account
         ):
             raise ReserveRefreshRejected("pool_vault_mapping_changed")
+        evidence["buys_disabled"] = bool(int(global_values["disable_flags"]) & 8)
         if int(global_values["disable_flags"]) & 16:
             raise ReserveRefreshRejected("pool_sells_disabled")
         base = _vault(
@@ -385,11 +321,13 @@ def validated_learning_state(
             original.pool_address,
         )
         virtual_quote = int(pool.get("virtual_quote_reserves", 0))
-        if virtual_quote < 0:
-            raise ReserveRefreshRejected("unsupported_negative_virtual_reserves")
         state.virtual_token_reserves = state.real_token_reserves = base
-        state.virtual_quote_reserves = quote + virtual_quote
-        state.real_quote_reserves = quote
+        state.virtual_quote_reserves, state.real_quote_reserves = pool_reserves(
+            quote, virtual_quote, pool.get("protocol_fees", 0), pool.get("creator_fees", 0)
+        )
+        if "protocol_fees" in pool:
+            evidence.update(protocol_fees=pool["protocol_fees"], creator_fees=pool["creator_fees"])
+        evidence.update(raw_quote_vault=quote, signed_adjustment=virtual_quote)
         # Migration/restart logs may retain the curve's native-SOL marker. The exact
         # Pool and quote vault above prove this identity; never mark an old quote verified.
         state.quote_mint = str(pool["quote_mint"])
@@ -409,7 +347,13 @@ def validated_learning_state(
         raise ReserveRefreshRejected("invalid_fee_supply")
     if state.real_quote_reserves < 0 or state.real_token_reserves < 0:
         raise ReserveRefreshRejected("invalid_real_reserves")
+    state.creator = creator
     empty = state.virtual_token_reserves == 0 or state.virtual_quote_reserves == 0
+    if not empty and state.real_quote_reserves == 0:
+        # A nonzero boosted price (or curve virtual reserve) alone is not sell cover.
+        if not allow_empty:
+            raise ReserveRefreshRejected("no_spendable_quote")
+        state.reserve_blocker = "no_spendable_quote"
     if empty and not allow_empty:
         raise ReserveRefreshRejected("no_executable_reserves")
     market_cap = (
@@ -441,6 +385,8 @@ def validated_learning_state(
     state.last_reserve_at = observed_at
     state.last_reserve_slot = slot
     state.reserve_source = "solana-rpc-learning"
+    state.protocol_observation = True
+    state.event_raw_quote = None
     state.last_reserve_event_id = f"learning-rpc:{slot}:{state.mint}"
     state.reserve_audit = {
         "proof_version": RESERVE_PROOF_VERSION,
@@ -455,13 +401,26 @@ def validated_learning_state(
         "fee_components_bps": (
             list(state.reserve_fee_components) if state.reserve_fee_components is not None else None
         ),
-        "economic_state": "empty_route" if empty else "reserves_present",
+        "economic_state": "empty_route" if empty else state.reserve_blocker or "reserves_present",
+        "creator": creator,
+        "real_token_reserves": state.real_token_reserves,
+        "buyback_bps": 0 if mayhem else global_values.get("buyback_basis_points"),
+        "creator_rate": (
+            "absent"
+            if creator == NATIVE_SOL_MINT
+            else "configured"
+            if creator_fee_gate and coin_creator_fee_bps
+            else "schedule"
+        ),
+        **evidence,
         "fee_market_cap": market_cap,
         "fee_supply": fee_supply,
         "fee_supply_source": "fixed_billion" if fixed_supply else "verified_mint",
         "is_mayhem_mode": mayhem,
         "is_holder_reward": holder_reward,
-        "account_recipe": RESERVE_ACCOUNT_RECIPE,
+        "account_recipe": CURRENT_RECIPE
+        if "protocol_fees" in evidence or "block0_tax_bps" in evidence
+        else RESERVE_ACCOUNT_RECIPE,
         "creator_fee_configurable": creator_fee_gate,
         "stored_creator_fee_bps": coin_creator_fee_bps,
         "fee_recipe": "pump-rust-client-0.1.13",

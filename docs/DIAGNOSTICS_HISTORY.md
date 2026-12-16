@@ -1,5 +1,10 @@
 # Local diagnostics history
 
+For the development build, see [private read-only investigation](INVESTIGATION.md)
+for access, verification, scoped measurements and interpretation. Schema 1 readers can
+ignore additional named fields. The optional investigation reports have their own
+30-minute cadence. Existing recording limits and the learning ledger remain unchanged.
+
 The v1.10.12 recovery follow-up preserves protected report intervals preferentially while
 keeping surviving interval sequence order. Optional intervals cannot displace an all-protected
 queue. If all bounded slots contain protected reports, a newer protected interval still evicts
@@ -711,7 +716,10 @@ in one response count as one batch. A valid snapshot on the same component clear
 venues, HTTP success, empty work, pressure deferrals and rejected stale/context-changed results
 do not establish recovery. `verified` describes the last accepted account validation, not a promise
 that a route remains executable or that its checkpoint was usable. Existing cumulative rejection
-counts count attempts, not unique missing learning outcomes.
+counts count attempts, not unique missing learning outcomes. Repeated valid learning responses
+can increment `rpc_accepted` without authorising another checkpoint or renewing shared validation
+health. The watchdog needs a successful atomic application to report recovery. Check applied
+route evidence and checkpoint results separately.
 
 Disabled learning refresh, learning Off, demo mode and a watchdog with no held positions do not
 raise active component warnings. Their retained in-process fault state is not relabelled as

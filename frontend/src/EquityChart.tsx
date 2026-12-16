@@ -1,13 +1,7 @@
 import { useId, useMemo, useState } from "react";
 import { CircleHelp } from "lucide-react";
-import { buildEquityJourney } from "./equityJourney";
+import { buildEquityJourney, validEquityPoints } from "./equityJourney";
 import type { EquityPoint, QuoteCurrency } from "./types";
-
-export function validEquityPoints(points: EquityPoint[]): EquityPoint[] {
-  return points.filter((point) => Number.isFinite(Date.parse(point.recorded_at))
-    && Number.isFinite(point.equity_lamports) && Number.isFinite(point.cash_lamports))
-    .slice().sort((a, b) => Date.parse(a.recorded_at) - Date.parse(b.recorded_at));
-}
 
 export function EquityChart({ points, currency, decimals, starting, peak, tall = false }: {
   points: EquityPoint[]; currency: QuoteCurrency; decimals: number;

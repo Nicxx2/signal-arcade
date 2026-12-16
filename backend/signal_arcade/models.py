@@ -304,6 +304,10 @@ class Decision(BaseModel):
     configuration_fingerprint: str | None = None
 
 
+CHECKPOINT_GRACE_SECONDS = 90
+LEARNING_EVIDENCE_SCHEMA_VERSION = "learning-evidence-v2"
+
+
 class LearningCheckpoint(BaseModel):
     route_snapshot: dict[str, Any] | None = None
     horizon_seconds: int = Field(gt=0)
@@ -340,6 +344,8 @@ class ChallengerSizeTrial(BaseModel):
 
     multiplier: float = Field(gt=0, le=4)
     budget_lamports: int = Field(gt=0)
+    # Only serialise this exceptional restriction on a completing curve buy.
+    requires_pool: bool = Field(default=False, exclude_if=lambda value: not value)
     token_units: int | None = Field(default=None, gt=0)
     entry_cost_lamports: int | None = Field(default=None, gt=0)
     entry_price_impact_fraction: float | None = Field(default=None, ge=0, le=1)
@@ -362,6 +368,8 @@ class LearningObservation(BaseModel):
     baseline_edge_index: float
     baseline_composite: int = Field(ge=0, le=100)
     features: dict[str, float]
+    # Only serialise this exceptional restriction on a completing curve buy.
+    requires_pool: bool = Field(default=False, exclude_if=lambda value: not value)
     token_units: int = Field(gt=0)
     entry_cost_lamports: int = Field(gt=0)
     entry_price_impact_fraction: float = Field(ge=0, le=1)
@@ -445,6 +453,8 @@ class LearningEvidenceEpisode(BaseModel):
     challenger_evaluations: dict[str, ChallengerEvaluationReceipt] = Field(default_factory=dict)
     size_trials: dict[str, ChallengerSizeTrial] = Field(default_factory=dict)
 
+    # Only serialise this exceptional restriction on a completing curve buy.
+    requires_pool: bool = Field(default=False, exclude_if=lambda value: not value)
     token_units: int | None = Field(default=None, gt=0)
     entry_cost_lamports: int | None = Field(default=None, gt=0)
     entry_account_minor: int | None = Field(default=None, ge=0)
@@ -637,6 +647,8 @@ class AiCriticAssessment(BaseModel):
     risk_flags: list[str] = Field(default_factory=list)
     summary: str = ""
     baseline_action: DecisionAction
+    # Only serialise this exceptional restriction on a completing curve buy.
+    requires_pool: bool = Field(default=False, exclude_if=lambda value: not value)
     token_units: int | None = Field(default=None, gt=0)
     entry_cost_lamports: int | None = Field(default=None, gt=0)
     fee_bps: int | None = Field(default=None, ge=0, le=10_000)
@@ -973,6 +985,8 @@ class Position(BaseModel):
     position_id: str
     mint: str
     symbol: str
+    # Only serialise this exceptional restriction on a completing curve buy.
+    requires_pool: bool = Field(default=False, exclude_if=lambda value: not value)
     token_units: int = Field(ge=0)
     entry_cost_lamports: int = Field(ge=0)
     book_value_lamports: int = Field(ge=0)

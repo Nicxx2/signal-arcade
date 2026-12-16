@@ -15,7 +15,8 @@ from pydantic import ValidationError
 from ..config import Settings
 from ..database import Database
 from ..intelligence.decision import DecisionEngine, assess_market_integrity
-from ..intelligence.features import TokenState
+from ..intelligence.features import SwapPermissions, TokenState
+from ..investigation import Investigation
 from ..models import (
     RISK_LIMITS,
     ChallengerEvaluationReceipt,
@@ -52,7 +53,14 @@ from ..strategy import (
     integrity_policy_for_baseline,
 )
 from ..work_timing import timed_work
-from .curve_math import quote_buy, quote_sell
+from .economics import (
+    LEGACY_MODEL,
+    MODEL,
+    NativeQuote,
+    ObservationUnavailable,
+    quote_state,
+    trade_budget,
+)
 from .exit_policy import ROUTE_BLOCKERS, assess_exit
 
 logger = logging.getLogger(__name__)
@@ -103,7 +111,12 @@ class PaperBroker:
 
     def __init__(self, database: Database, settings: Settings) -> None:
         self.database = database
+        self.swap_permissions = SwapPermissions(
+            database.get_setting("pump_swap_permissions"),
+            lambda value: database.set_setting("pump_swap_permissions", value),
+        )
         self.settings = settings
+        self.monitor: Investigation | None = None
         self.last_diagnostic_equity: dict[str, Any] | None = None
         self.initialized = bool(database.get_setting("portfolio_initialized", False))
         self.quote_currency = QuoteCurrency(
@@ -464,7 +477,7 @@ class PaperBroker:
         )
         try:
             selected_account_minor = self._account_minor_from_sol(
-                max(1, int(selected_size_sol * LAMPORTS_PER_SOL)),
+                max(1, trade_budget(selected_size_sol)),
                 sol_usd_price,
                 ROUND_CEILING,
             )
@@ -513,7 +526,7 @@ class PaperBroker:
         portfolio: PortfolioSnapshot,
     ) -> tuple[float, float, list[str]]:
         limits = self.risk_limits(decision.risk_mode)
-        desired_lamports = max(1, int(desired_size_sol * LAMPORTS_PER_SOL))
+        desired_lamports = max(1, trade_budget(desired_size_sol))
         capacity_positions = self._capacity_positions(portfolio)
         pending_buys = [order for order in self.pending.values() if order.side == Side.BUY]
         exposure = sum(position.entry_cost_lamports for position in capacity_positions)
@@ -582,7 +595,7 @@ class PaperBroker:
             return None, None
         request = max(
             1,
-            int(self.planned_order_size_sol(mode, sol_usd_price=sol_usd_price) * LAMPORTS_PER_SOL),
+            trade_budget(self.planned_order_size_sol(mode, sol_usd_price=sol_usd_price)),
         )
         try:
             required = self._account_minor_from_sol(
@@ -657,7 +670,9 @@ class PaperBroker:
         drawdown_limit = self.drawdown_limit_fraction(decision.risk_mode)
         if drawdown_limit is not None and portfolio.drawdown_fraction >= drawdown_limit:
             return "portfolio_drawdown_limit_reached", None, None
-        request = int((decision.planned_order_size_sol or limits.order_size_sol) * LAMPORTS_PER_SOL)
+        request = trade_budget(decision.planned_order_size_sol or limits.order_size_sol)
+        if request <= 0:
+            return "paper_order_below_one_lamport", None, None
         try:
             required = self._account_minor_from_sol(
                 request + self.settings.network_fee_lamports + self.settings.priority_fee_lamports,
@@ -730,8 +745,8 @@ class PaperBroker:
                 if multiplier > 1.0 and integrity.state != MarketIntegrityState.CLEAN:
                     return "challenger_sizing_integrity_guard_failed"
                 expected_size_sol *= multiplier
-        planned_lamports = int(decision.planned_order_size_sol * LAMPORTS_PER_SOL)
-        selected_lamports = int(expected_size_sol * LAMPORTS_PER_SOL)
+        planned_lamports = trade_budget(decision.planned_order_size_sol)
+        selected_lamports = trade_budget(expected_size_sol)
         if abs(planned_lamports - selected_lamports) > 1:
             return "current_baseline_size_receipt_mismatch"
         return None
@@ -1073,7 +1088,13 @@ class PaperBroker:
         now: datetime,
         sol_usd_price: float | None,
     ) -> FillReceipt | None:
-        if now < order.created_at or now < order.fill_after:
+        if (
+            state.reserve_blocker
+            or now < order.created_at
+            or now < order.fill_after
+            or order.mint != state.mint
+            or order.order_id not in self.pending
+        ):
             return None
         network = self.settings.network_fee_lamports + self.settings.priority_fee_lamports
         fee_bps = (
@@ -1084,30 +1105,44 @@ class PaperBroker:
         sell_position: Position | None = None
         try:
             if order.side == Side.BUY:
-                quote = quote_buy(
-                    virtual_token_reserves=state.virtual_token_reserves,
-                    virtual_sol_reserves=state.virtual_quote_reserves,
-                    real_token_reserves=state.real_token_reserves,
-                    wallet_trade_budget_lamports=order.requested_sol_lamports,
-                    fee_bps=fee_bps,
-                    network_fee_lamports=network,
+                quote = quote_state(
+                    state,
+                    Side.BUY,
+                    order.requested_sol_lamports,
+                    fee_bps,
+                    network,
+                    now=now,
+                    monitor=self.monitor,
+                    consumer="buy",
+                    stale_after=self.settings.stale_market_seconds,
                 )
             else:
                 sell_position = self.positions.get(order.mint)
                 if sell_position is None:
                     raise ValueError("position no longer exists")
-                if now < sell_position.opened_at:
+                # A legacy zero quantity means close the entire holding.
+                if order.requested_token_units not in (0, sell_position.token_units):
+                    raise ValueError("exit quantity changed before fill")
+                if now < sell_position.opened_at or (
+                    sell_position.requires_pool and state.venue != "pump_swap"
+                ):
                     return None
-                quote = quote_sell(
-                    virtual_token_reserves=state.virtual_token_reserves,
-                    virtual_sol_reserves=state.virtual_quote_reserves,
-                    token_units=sell_position.token_units,
-                    fee_bps=fee_bps,
-                    network_fee_lamports=network,
-                    real_quote_reserves=state.real_quote_reserves,
-                    fee_components=state.reserve_fee_components,
-                    lp_fee_bps=state.reserve_lp_fee_bps,
+                quote = quote_state(
+                    state,
+                    Side.SELL,
+                    sell_position.token_units,
+                    fee_bps,
+                    network,
+                    now=now,
+                    monitor=self.monitor,
+                    consumer="sell",
+                    stale_after=self.settings.stale_market_seconds,
+                    requires_pool=sell_position.requires_pool,
                 )
+        except ObservationUnavailable:
+            # No cash movement or failed fill for a transient gap in proof.
+            # The existing latency and expiry rules still own this order.
+            return None
         except ValueError as exc:
             self._fail_order(order, str(exc), now)
             return None
@@ -1171,7 +1206,10 @@ class PaperBroker:
                 real_quote_reserves=state.real_quote_reserves,
                 fee_bps=fee_bps,
             ),
-            execution_fee_provenance={
+            execution_model_version=MODEL if isinstance(quote, NativeQuote) else LEGACY_MODEL,
+            execution_fee_provenance=quote.recipe()
+            if isinstance(quote, NativeQuote)
+            else {
                 "version": 1,
                 "rounding": (
                     "components"
@@ -1200,7 +1238,9 @@ class PaperBroker:
                 ),
                 f"protocol_fee_bps={fee_bps}",
                 (
-                    "fee_source=observed_event"
+                    f"fee_source={quote.terms.source}"
+                    if isinstance(quote, NativeQuote)
+                    else "fee_source=observed_event"
                     if state.reserve_fee_components is not None or state.fee_bps
                     else "fee_source=configured_fallback"
                 ),
@@ -1246,6 +1286,10 @@ class PaperBroker:
         else:
             self._account_sell(filled_order, receipt)
         self.pending.pop(order.order_id, None)
+        if self.monitor is not None:
+            self.monitor.fill(
+                receipt, self.settings.network_fee_lamports, self.settings.priority_fee_lamports
+            )
         return receipt
 
     def _account_buy(
@@ -1266,6 +1310,11 @@ class PaperBroker:
             position_id=uuid.uuid4().hex,
             mint=order.mint,
             symbol=order.symbol,
+            requires_pool=(
+                receipt.execution_model_version == MODEL
+                and state.venue == "pump_curve"
+                and receipt.token_units >= state.real_token_reserves
+            ),
             token_units=receipt.token_units,
             entry_cost_lamports=total,
             book_value_lamports=trade_cost,
@@ -1453,6 +1502,11 @@ class PaperBroker:
             challenger_evaluations=(
                 dict(policy.challenger_evaluations) if policy is not None else {}
             ),
+            requires_pool=(
+                receipt.execution_model_version == MODEL
+                and state.venue == "pump_curve"
+                and receipt.token_units >= state.real_token_reserves
+            ),
             token_units=receipt.token_units,
             entry_cost_lamports=receipt.net_sol_lamports,
             entry_account_minor=receipt.account_net_minor,
@@ -1494,7 +1548,11 @@ class PaperBroker:
         position.pool_quote_token_account = state.pool_quote_token_account
         position.quote_mint = state.quote_mint
         blockers = sorted(set(features.hard_flags) & UNFILLABLE_SELL_FLAGS)
-        if "stale_market_data" in blockers:
+        if position.requires_pool and (state.venue != "pump_swap" or not state.route_verified):
+            blockers.append("migration_route_unconfirmed")
+        if state.reserve_blocker:
+            blockers.append(state.reserve_blocker)
+        if state.reserve_blocker or "stale_market_data" in blockers:
             position.mark_is_stale = True
             position.mark_is_executable = False
             position.mark_blockers = blockers
@@ -1503,21 +1561,19 @@ class PaperBroker:
             return
         was_executable = position.mark_is_executable
         try:
-            quote = quote_sell(
-                virtual_token_reserves=state.virtual_token_reserves,
-                virtual_sol_reserves=state.virtual_quote_reserves,
-                token_units=position.token_units,
-                fee_bps=(
-                    state.fee_bps
-                    if state.reserve_fee_components is not None
-                    else state.fee_bps or self.settings.pump_fee_bps
-                ),
-                network_fee_lamports=(
-                    self.settings.network_fee_lamports + self.settings.priority_fee_lamports
-                ),
-                real_quote_reserves=state.real_quote_reserves,
-                fee_components=state.reserve_fee_components,
-                lp_fee_bps=state.reserve_lp_fee_bps,
+            quote = quote_state(
+                state,
+                Side.SELL,
+                position.token_units,
+                state.fee_bps
+                if state.reserve_fee_components is not None
+                else state.fee_bps or self.settings.pump_fee_bps,
+                self.settings.network_fee_lamports + self.settings.priority_fee_lamports,
+                now=effective_marked_at,
+                monitor=self.monitor,
+                consumer="mark",
+                stale_after=self.settings.stale_market_seconds,
+                requires_pool=position.requires_pool,
             )
             position.last_mark_lamports = self._account_minor_from_sol(
                 quote.wallet_sol_lamports, sol_usd_price, ROUND_FLOOR
@@ -1666,6 +1722,8 @@ class PaperBroker:
         order.filled_at = now
         self.database.save_order(order)
         self.pending.pop(order.order_id, None)
+        if self.monitor is not None:
+            self.monitor.count("order.failed." + order.side.value)
 
     def _pending_reservation(self, order: PaperOrder, sol_usd_price: float | None) -> int:
         if order.reserved_account_minor > 0:
@@ -1735,10 +1793,7 @@ class PaperBroker:
                 return provenance_blocker
             assert decision.planned_order_size_sol is not None
             if (
-                abs(
-                    order.requested_sol_lamports
-                    - int(decision.planned_order_size_sol * LAMPORTS_PER_SOL)
-                )
+                abs(order.requested_sol_lamports - trade_budget(decision.planned_order_size_sol))
                 > 1
             ):
                 return "pending_order_size_differs_from_entry_receipt"
@@ -1866,23 +1921,27 @@ class PaperBroker:
                 or age is None
                 or age > self.settings.position_mark_stale_seconds
             )
+            restricted = stored.venue == "pump_swap" and self.swap_permissions.mark_blocked(
+                stored.last_marked_at
+            )
+            executable = stored.mark_is_executable and not restricted
             status = (
                 PositionMarketStatus.DORMANT
                 if stale
                 else (
-                    PositionMarketStatus.ACTIVE
-                    if stored.mark_is_executable
-                    else PositionMarketStatus.EXIT_BLOCKED
+                    PositionMarketStatus.ACTIVE if executable else PositionMarketStatus.EXIT_BLOCKED
                 )
             )
             blockers = list(stored.mark_blockers)
+            if restricted and "pool_sells_disabled" not in blockers:
+                blockers.append("pool_sells_disabled")
             if stale and "stale_market_data" not in blockers:
                 blockers.append("stale_market_data")
             position = stored.model_copy(
                 update={
                     "mark_age_seconds": age,
                     "mark_is_stale": stale,
-                    "mark_is_executable": bool(not stale and stored.mark_is_executable),
+                    "mark_is_executable": bool(not stale and executable),
                     "mark_blockers": blockers,
                     "market_status": status,
                 }

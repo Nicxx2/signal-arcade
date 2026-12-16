@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, test } from "vitest";
-import { EquityChart, validEquityPoints } from "./EquityChart";
+import { EquityChart } from "./EquityChart";
+import { validEquityPoints } from "./equityJourney";
 import type { EquityPoint } from "./types";
 
 afterEach(cleanup);

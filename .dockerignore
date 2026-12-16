@@ -43,7 +43,9 @@ tests
 docs
 scripts
 compose*.yaml
+AGENTS.md
 CHANGELOG.md
+DOCKERHUB.md
 CODE_OF_CONDUCT.md
 CONTRIBUTING.md
 SECURITY.md

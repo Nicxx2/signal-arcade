@@ -5,6 +5,23 @@ import type { ChampionImpactComparison, ChampionImpactReport, ChallengerSkillSta
 
 afterEach(cleanup);
 
+test("keeps relative gains separate from losses and exposes veto outcomes and missing groups", () => {
+  const value = props();
+  value.learning.active_skill_versions = { entry: "one" };
+  const r = value.learning.champion_impact!;
+  r.versions = { entry: "one" };
+  r.comparisons = [{ ...comparison, subject: "entry", better_count: 21, worse_count: 2, equal_count: 22, unknown_count: 15,
+    actions: { supported_entry: 22, supported_veto: 38, fallback: 0, unavailable: 0 },
+    action_outcomes: { supported_veto: { loss: 21, profit: 2, flat: 0, unknown: 15 } },
+    slices: [{ group: "pump_swap", observed_count: 15, usable_count: 0, reference_mean: null, supported_mean: null, mean_advantage: null }],
+  }];
+  render(<ChampionImpact {...value} />);
+  expect(screen.getByText(/average return after costs was still negative/)).toBeInTheDocument();
+  fireEvent.click(screen.getByText("Outcomes by decision, time and venue"));
+  expect(screen.getByText(/21 losses avoided · 2 profitable entries rejected · 0 flat · 15 unknown/)).toBeVisible();
+  expect(screen.getByText(/0\/15 usable · Outcome unknown/)).toBeVisible();
+});
+
 test("selectivity and actual fallback results remain separate from quoted impact", () => {
   const value = props();
   value.learning.active_skill_versions = { manipulation: "m1" };
@@ -196,4 +213,16 @@ test("pending-only evidence displays unknown values instead of zero returns", ()
   render(<ChampionImpact {...value} />);
   expect(screen.getAllByText("—")).toHaveLength(3);
   expect(screen.queryByRole("img")).not.toBeInTheDocument();
+});
+
+test("shows uncapped losses of opportunity without claiming significance", () => {
+  const value = props();
+  Object.assign(value.learning.champion_impact!.comparisons[0]!, {
+    state: "uncertain", reference_mean: 0.115, supported_mean: 0, mean_advantage: -0.115,
+    lower_bound: -2.1, upper_bound: 1.87,
+  });
+  render(<ChampionImpact {...value} />);
+  expect(screen.getByText("+11.5%")).toBeInTheDocument();
+  expect(screen.getByText("-11.5 pp")).toBeInTheDocument();
+  expect(screen.queryByText("Observed advantage")).not.toBeInTheDocument();
 });

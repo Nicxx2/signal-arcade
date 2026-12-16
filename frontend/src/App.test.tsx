@@ -760,6 +760,8 @@ test("renders the paper-only arena from a snapshot", async () => {
   expect(screen.getByLabelText("Signal Arcade version 1.4.4")).toHaveTextContent("v1.4.4");
   expect(screen.getByText("Paper only")).toBeInTheDocument();
   expect(screen.getByText("Synthetic demo market")).toBeInTheDocument();
+  expect(screen.getByText(/Simulated market observations/)).toBeVisible();
+  expect(screen.queryByText(/Real market observations/)).not.toBeInTheDocument();
   expect(screen.getByText("Paper engine running")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "System status: all good" })).toBeInTheDocument();
 });
@@ -2404,6 +2406,8 @@ test("filters every season view by exact profile and marks all-profile history a
           { profile_fingerprint: aggressiveDefault.profile_fingerprint, risk_mode: "aggressive", drawdown_policy: aggressiveDefault.drawdown_policy, effective_drawdown_bps: 2_500, season_count: 1 },
         ],
         seasons,
+        performance: { season_id: "profile-season-4", state: "unreconciled", starting_minor: 1_000_000_000,
+          equity_minor: 1_000_000_000, peak_minor: 1_100_000_000, net_minor: 0, drawdown_minor: 100_000_000 },
         summary: { season_count: 5, completed_seasons: 4, profitable_seasons: 3, losing_seasons: 1, average_win_rate: 0.6, best_return_fraction: 0.5 },
       }) };
     }
@@ -2413,20 +2417,25 @@ test("filters every season view by exact profile and marks all-profile history a
   render(<App />);
   expect(await screen.findByText("Your strategy, playing forward.")).toBeInTheDocument();
 
-  fireEvent.click(screen.getByRole("button", { name: "Results" }));
-  fireEvent.click(await screen.findByRole("button", { name: "Seasons" }));
-  const comparisonTrigger = await screen.findByRole("button", { name: "Season comparison" });
+  fireEvent.click(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("button", { name: "Results" }));
+  const views = within(await screen.findByRole("group", { name: "Results view" }));
+  fireEvent.click(views.getByRole("button", { name: "Seasons" }));
+  const filter = within(await screen.findByRole("region", { name: "Compare seasons" }));
+  const comparisonTrigger = filter.getByRole("button", { name: "Season comparison" });
   const chooseComparison = (name: RegExp) => {
     fireEvent.click(comparisonTrigger);
-    const dialog = screen.getByRole("dialog", { name: "Choose season comparison" });
+    const dialog = filter.getByRole("dialog", { name: "Choose season comparison" });
     fireEvent.click(within(dialog).getByRole("radio", { name }));
   };
   expect(screen.getByText("Season 1")).toBeInTheDocument();
   expect(screen.getByText("Season 4")).toBeInTheDocument();
+  fireEvent.click(screen.getByText("Current season · Equity, costs and drawdown"));
+  expect(screen.getByText(/Receipt totals could not be reconciled/)).toBeVisible();
+  expect(screen.getByText(/Individual fee splits require separate receipt replay/)).toBeVisible();
   expect(screen.queryByText("Season 2")).not.toBeInTheDocument();
   expect(screen.queryByText("Season 5")).not.toBeInTheDocument();
   fireEvent.click(comparisonTrigger);
-  const picker = screen.getByRole("dialog", { name: "Choose season comparison" });
+  const picker = filter.getByRole("dialog", { name: "Choose season comparison" });
   expect(within(picker).getByRole("region", { name: "SOL seasons" })).toBeInTheDocument();
   expect(within(picker).getByRole("region", { name: "USDC seasons" })).toBeInTheDocument();
   fireEvent.click(within(picker).getByRole("radio", { name: /^All seasons/ }));
@@ -2443,6 +2452,7 @@ test("filters every season view by exact profile and marks all-profile history a
 
   chooseComparison(/^1 SOL · Balanced · DD off/);
   expect(screen.getByText("SOL 1 · Balanced · DD off")).toBeInTheDocument();
+  expect(screen.queryByText("Current season · Equity, costs and drawdown")).not.toBeInTheDocument();
   expect(screen.getByText("Season 2")).toBeInTheDocument();
   expect(screen.queryByText("Season 1")).not.toBeInTheDocument();
 
@@ -4720,6 +4730,8 @@ test("labels Champion availability separately from the named contender's gates",
   skill.gate_artifact_version = "newest";
   skill.gate_subject = "latest_candidate";
   skill.gates = [{ ...skill.gates[0]!, current: 0.3, state: "not_met" }];
+  skill.activation_blockers = ["Need 9 more usable forward pairs"];
+  skill.promotion_blockers = ["Too many worse outcomes"];
   const data = { ...snapshot, learning: { ...snapshot.learning, skills: [skill] } } satisfies Snapshot;
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => data }));
   render(<App />);
@@ -4732,6 +4744,10 @@ test("labels Champion availability separately from the named contender's gates",
   expect(within(card).getByText("Candidate · collecting proof")).toBeInTheDocument();
   expect(within(card).getByText("0 / 1 candidate gates")).toHaveAttribute("title", "newest");
   expect(within(card).getByText("Waiting for evidence")).toBeInTheDocument();
+  fireEvent.click(within(card).getByText("Candidate checks and permission"));
+  expect(await within(card).findByText(/Need 9 more usable forward pairs/)).toBeInTheDocument();
+  expect(within(card).getByText(/Too many worse outcomes/)).toBeInTheDocument();
+  expect(within(card).getByText(/· Unmet/)).toBeInTheDocument();
 });
 
 test("describes an unavailable capacity refresh without claiming storage is healthy", async () => {

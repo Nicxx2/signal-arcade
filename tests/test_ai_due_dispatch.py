@@ -73,7 +73,11 @@ def test_dispatch_filter_matches_real_outcomes_fees_failures_and_pending_state(
         at += timedelta(seconds=90)
     elif case == "expired":
         at += timedelta(seconds=90, microseconds=1)
-    state.last_reserve_at = now if case == "stale" else at
+    if case != "stale":
+        # A fresh dispatch needs a fresh proof, including its slot and account clock.
+        _, result, decoder, _ = route_fixture()
+        result["slot"] = state.last_reserve_slot + 1
+        state = validated_learning_state(state, result, decoder, requested_at=at, observed_at=at)
     if case == "empty":
         state.real_quote_reserves = 0
     changes = {

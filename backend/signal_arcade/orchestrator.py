@@ -9,7 +9,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import replace
@@ -34,8 +34,8 @@ from .diagnostics_optional import runtime_work_parts
 from .event_queue import SeasonEventQueue
 from .intelligence.collection_diagnostics import CollectionTargets, rejection_category
 from .intelligence.decision import DecisionEngine, deterministic_explanation
-from .intelligence.features import FeatureEngine, TokenState
-from .intelligence.learning import FEATURE_SCHEMA_VERSION, LearningEngine
+from .intelligence.features import FeatureEngine, TokenState, swap_configuration
+from .intelligence.learning import FEATURE_SCHEMA_VERSION, HEARTBEAT_SECONDS, LearningEngine
 from .intelligence.reserve_health import ReserveValidationHealth, compact_validation_health
 from .intelligence.reserve_refresh import (
     ReserveRefreshRejected,
@@ -44,6 +44,7 @@ from .intelligence.reserve_refresh import (
     validated_learning_state,
 )
 from .intelligence.training_job import TrainingJob, release_training_workspace
+from .investigation import Investigation
 from .models import (
     AiDecisionMode,
     DataValue,
@@ -66,7 +67,9 @@ from .models import (
 )
 from .paper.broker import PaperBroker
 from .paper.curve_math import quote_sell
+from .paper.economics import MODEL as ECONOMIC_MODEL
 from .paper.exit_policy import POLICY_VERSION as EXIT_POLICY_VERSION
+from .paper.performance import ReceiptTotals
 from .provider_settings import (
     PROVIDER_PRESETS,
     ProviderConfiguration,
@@ -498,7 +501,7 @@ class EventBus:
         for queue in dead:
             self._subscribers.discard(queue)
 
-    async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
+    async def subscribe(self) -> AsyncGenerator[dict[str, Any], None]:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=50)
         self._subscribers.add(queue)
         try:
@@ -569,6 +572,7 @@ class Orchestrator:
             ),
         )
         self.broker = PaperBroker(self.database, settings)
+        self.features.swap_permissions = self.broker.swap_permissions
         stored_risk_mode = RiskMode(self.database.get_setting("risk_mode", RiskMode.BALANCED.value))
         profile_risk_mode = (
             self.broker.season_profile.get("risk_mode")
@@ -656,6 +660,15 @@ class Orchestrator:
             ),
             writer_blocked_reason=self._diagnostics_writer_blocked_reason,
         )
+        self.monitor = (
+            Investigation(self.learning.collection_diagnostics.scope)
+            if self.diagnostics.enabled
+            else None
+        )
+        self.broker.monitor = self.monitor
+        self.learning.monitor = self.monitor
+        self.ai_lab.investigation = self.monitor
+        self.event_queue.monitor = self.monitor
         self._last_drop_at: datetime | None = None
         self._integrity_stream_gap_at: datetime | None = None
         self._integrity_mint_gap_at: OrderedDict[str, datetime] = OrderedDict()
@@ -675,6 +688,7 @@ class Orchestrator:
         self._enrichment_incident_active = "enrichment_worker" in active_incident_scopes
         self._heartbeat_incident_active = "heartbeat_worker" in active_incident_scopes
         self._learning_trainer_incident_active = "learning_trainer" in active_incident_scopes
+        self._learning_rpc_slots: OrderedDict[tuple[str, ...], int] = OrderedDict()
         self._learning_invalid_routes: OrderedDict[str, tuple[str, ...]] = OrderedDict()
         self._reserve_validation = ReserveValidationHealth()
         self._learning_dispatch_counts = {"due": 0, "not_due": 0}
@@ -937,6 +951,7 @@ class Orchestrator:
             if state is None:
                 self.features.tokens[mint] = TokenState(
                     mint=mint,
+                    swap_permissions=self.features.swap_permissions,
                     symbol=position.symbol,
                     venue=position.venue,
                     curve_address=position.curve_address,
@@ -1054,6 +1069,7 @@ class Orchestrator:
             self._position_route_probes.clear()
             self._invalidate_accounting_views()
             self.features = FeatureEngine(stale_market_seconds=self.settings.stale_market_seconds)
+            self.features.swap_permissions = self.broker.swap_permissions
             self._event_order_by_mint.clear()
             self.last_decision_at.clear()
             self.last_recorded_decision.clear()
@@ -1119,7 +1135,8 @@ class Orchestrator:
 
     def _critical_event(self, event: MarketEvent) -> bool:
         return bool(
-            event.mint in self.broker.positions
+            swap_configuration(event)
+            or event.mint in self.broker.positions
             or self.ai_lab.has_pending_outcome(event.mint or "")
             or self.broker.has_pending_for(event.mint or "")
         )
@@ -1138,6 +1155,8 @@ class Orchestrator:
     def _mark_integrity_stream_gap(self, observed_at: datetime) -> None:
         """Invalidate every token's integrity window after a source-wide continuity break."""
 
+        if self.monitor is not None:
+            self.monitor.gap(observed_at)
         self._integrity_stream_gap_at = observed_at
         # The newer global boundary supersedes every older token-local boundary.
         self._integrity_mint_gap_at.clear()
@@ -1287,9 +1306,9 @@ class Orchestrator:
             self._event_order_by_mint[mint] = (slot, max(sequence, cursor_sequence))
 
     def _event_regresses_verified_route(self, event: MarketEvent) -> bool:
-        """Ignore late bonding-curve trades after the executable route migrated to PumpSwap."""
+        """Late curve logs must not evaluate a candidate against a verified Pool."""
 
-        if event.kind != EventKind.TRADE or not event.mint:
+        if not event.mint:
             return False
         state = self.features.tokens.get(event.mint)
         return bool(
@@ -1907,11 +1926,17 @@ class Orchestrator:
             else None
         )
         context = self._diagnostic_context()
-        recorder.optional_events(
+        optional = (
             self._collection_diagnostic_events()
             + self._reserve_layout_diagnostic_events()
             + self._collection_detail_diagnostic_events()
         )
+        if self.monitor is not None:
+            try:
+                optional.extend(self.monitor.events())
+            except Exception:
+                recorder.recording_failed(collection=False)
+        recorder.optional_events(optional)
         recorder.collect(
             pipeline=pipeline,
             context=context,
@@ -1954,7 +1979,7 @@ class Orchestrator:
             recorder.enabled
             and not self.stop_event.is_set()
             and recorder.collection_due()
-            and time.monotonic() - recorder.previous_monotonic >= 75
+            and time.monotonic() >= recorder.previous_monotonic + 75
             and len(recorder.queue) < (recorder.queue.maxlen or 0)
             and math.isfinite(self.last_processing_lag_seconds)
             and not self._has_pending_sell()
@@ -2128,12 +2153,17 @@ class Orchestrator:
                     "kind": "training",
                     "at": time.time(),
                     "ran": ran,
+                    "result": getattr(job.workspace, "fit_result", "unknown")
+                    if ran
+                    else getattr(job, "discard_reason", "unknown"),
+                    "skips": getattr(job.workspace._training_output, "skips", {}),
                     "phases": {key: number(value) for key, value in job.phase_seconds.items()},
                     "publish_seconds": number(time.monotonic() - phase_started),
                     "risk": job.key[0].value,
                     "configuration": identity(job.key[1]),
                 }
             ]
+            omitted = 0
             if ran and job.workspace._training_output is not None:
                 for artifact, _, _ in job.workspace._training_output.artifacts[:6]:
                     try:
@@ -2142,7 +2172,10 @@ class Orchestrator:
                         )
                     except Exception:
                         reports.append(None)
-            self.diagnostics.publication(reports)
+                # Preserve the true denominator even when the group exceeds
+                # the bounded proof slots. The recorder counts capacity losses.
+                omitted = max(0, len(job.workspace._training_output.artifacts) - 6)
+            self.diagnostics.publication(reports, omitted_proofs=omitted)
         except Exception:
             # Reporting must not turn a committed publication into an apparent training failure.
             self.diagnostics.recording_failed(collection=False)
@@ -2185,6 +2218,8 @@ class Orchestrator:
                     self.diagnostics.observe_phase("training_prepare", phase_started)
                 if job is None:
                     continue
+                if self.monitor is not None:
+                    self.monitor.count("training.prepared")
                 fit_error = None
                 try:
                     await _joined_to_thread(learner.fit_training_job, job)
@@ -2197,6 +2232,8 @@ class Orchestrator:
                     and await self._resolve_incidents_safe("learning_trainer")
                 ):
                     self._learning_trainer_incident_active = False
+                    if self.monitor is not None:
+                        self.monitor.count("training.incident_resolved")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2606,7 +2643,7 @@ class Orchestrator:
             with self.diagnostics.measure("event_features"):
                 state = self.features.apply(event)
             if state is None:
-                return False
+                return swap_configuration(event)
             observed_at = max(
                 observed
                 for observed in (
@@ -2618,6 +2655,12 @@ class Orchestrator:
             )
 
             is_trade = event.kind == EventKind.TRADE
+            if (
+                self.monitor is not None
+                and is_trade
+                and state.last_reserve_event_id == event.event_id
+            ):
+                self.monitor.reserve("stream", state, "observed", state.reserve_blocker)
             if is_trade and self.learning.has_pending_mint(state.mint):
                 due = self.learning.has_due_market_work(state.mint, observed_at)
                 category = "due" if due else "not_due"
@@ -2785,6 +2828,8 @@ class Orchestrator:
                         live=not self.demo_mode and integrity_learning_eligible,
                         baseline_actionable=baseline_entry_actionable,
                     )
+                if self.monitor is not None:
+                    self.monitor.participation(decision, baseline_entry_actionable)
                 # The optional critic can only affect an entry the broker could actually submit.
                 # Skipping capacity/exposure-blocked candidates avoids wasting local inference and
                 # keeps qualification evidence aligned with decisions where a veto had value.
@@ -2823,6 +2868,14 @@ class Orchestrator:
                                 "blockers": [*decision.blockers, blocker],
                             }
                         )
+                if self.monitor is not None:
+                    self.monitor.count("decision." + decision.action.value)
+                    if not integrity_learning_eligible:
+                        self.monitor.count("decision.integrity_excluded")
+                    if order is not None:
+                        self.monitor.count("decision.order_accepted")
+                    elif baseline_entry_actionable:
+                        self.monitor.count("decision.actionable_without_order")
                 if self._should_record_decision(decision):
                     with self.diagnostics.measure("event_decision_save"):
                         await _detailed_to_thread(
@@ -3005,6 +3058,7 @@ class Orchestrator:
             # Frozen evidence semantics are part of provenance. A schema change starts a new
             # forward cohort while retaining every older observation and model for audit.
             "learning_evidence_schema": "stream-integrity-v6",
+            "economic_model": ECONOMIC_MODEL,
             "risk_mode": mode.value,
             "demo_mode": self.demo_mode,
             "fees": {
@@ -3428,7 +3482,11 @@ class Orchestrator:
             if target.get("needs_route"):
                 pool_address = str(target.get("pool_address") or "")
                 pool_account = accounts.get(pool_address)
-                if isinstance(pool_account, dict) and pool_account.get("owner") == PUMP_AMM_PROGRAM:
+                if (
+                    isinstance(pool_account, dict)
+                    and pool_account.get("owner") == PUMP_AMM_PROGRAM
+                    and not pool_account.get("executable")
+                ):
                     pool = self.solana.decode_pump_swap_pool(pool_account.get("raw", b""))
                     if isinstance(pool, dict) and pool.get("base_mint") == mint:
                         quote_mint = pool.get("quote_mint")
@@ -4173,7 +4231,11 @@ class Orchestrator:
         decoded: dict[str, Any] | None = None
         try:
             account = await self.http.solana_account_info(pool_address, critical=True)
-            if account is not None and account.get("owner") == PUMP_AMM_PROGRAM:
+            if (
+                account is not None
+                and account.get("owner") == PUMP_AMM_PROGRAM
+                and not account.get("executable")
+            ):
                 decoded = self.solana.decode_pump_swap_pool(account["raw"])
         except asyncio.CancelledError:
             raise
@@ -4806,6 +4868,8 @@ class Orchestrator:
                             observed_at=now,
                         )
                 except ReserveRefreshRejected as exc:
+                    if self.monitor is not None:
+                        self.monitor.reserve("learning", current, "rejected", exc)
                     validation.rejected(current.venue, exc)
                     collection.record_targets(targets, "rpc_rejected", [mint])
                     self._learning_refresh_rejected(str(exc))
@@ -4814,18 +4878,40 @@ class Orchestrator:
                     collection.record_targets(targets, "rpc_rejected", [mint])
                     self._learning_refresh_rejected("malformed_snapshot")
                     continue
-                validation.accepted(current.venue)
+                # A repeated confirmed slot cannot renew a checkpoint window. Keep this
+                # cursor separate from the live route and the watchdog's applied proof.
+                identity = route_identity(current)
+                previous = self._learning_rpc_slots.get(identity, 0)
+                if refreshed.last_reserve_slot < previous:
+                    self._learning_refresh_rejected("stale_slot_or_timestamp")
+                    collection.record_targets(targets, "rpc_rejected", [mint])
+                    continue
+                # Collection counts validated responses even for already-resolved
+                # targets. Only a new slot can clear health or supply a checkpoint.
                 self._learning_refresh_status["accepted_routes"] += 1
                 collection.record_targets(targets, "rpc_accepted", [mint])
+                if refreshed.last_reserve_slot == previous:
+                    if self.monitor is not None:
+                        self.monitor.reserve("learning", refreshed, "repeated_slot")
+                    continue
+                self._learning_rpc_slots[identity] = refreshed.last_reserve_slot
+                self._learning_rpc_slots.move_to_end(identity)
+                if len(self._learning_rpc_slots) > self.solana.max_pool_mappings:
+                    self._learning_rpc_slots.popitem(last=False)
+                validation.accepted(current.venue)
                 with measure_work("rpc_observe"):
-                    self._learning_refresh_status["checkpoint_updates"] += (
-                        self.learning.observe_market(
-                            refreshed,
-                            now,
-                            live=True,
-                            cached=True,
-                        )
+                    updates = self.learning.observe_market(
+                        refreshed,
+                        now,
+                        live=True,
+                        cached=True,
                     )
+                    self._learning_refresh_status["checkpoint_updates"] += updates
+                    if self.monitor is not None:
+                        self.monitor.reserve(
+                            "learning", refreshed, "applied", accounts=result.get("accounts")
+                        )
+                        self.monitor.count("learning.checkpoint_updates", updates)
 
     def _position_watchdog_interval_seconds(self) -> float:
         quota = self.quota.snapshot().get("solana", {})
@@ -5154,9 +5240,9 @@ class Orchestrator:
         result: dict[str, Any],
         now: datetime,
     ) -> tuple[list[FillReceipt], set[str], int]:
-        slot = int(result.get("slot") or 0)
+        slot = result.get("slot")
         accounts = result.get("accounts")
-        if slot <= 0 or not isinstance(accounts, dict):
+        if type(slot) is not int or not 0 < slot < 2**64 or not isinstance(accounts, dict):
             return [], set(), 0
         refreshed: set[str] = set()
         with self._reserve_validation.batch("watchdog") as validation:
@@ -5171,25 +5257,38 @@ class Orchestrator:
                     or state.venue != target.get("venue")
                     or state.curve_address != str(target.get("curve_address") or "")
                     or state.pool_address != str(target.get("pool_address") or "")
+                    or state.pool_base_token_account != target.get("pool_base_token_account", "")
+                    or state.pool_quote_token_account != target.get("pool_quote_token_account", "")
                 ):
+                    continue
+                requested = _stored_datetime(target.get("requested_at"))
+                if "requested_at" in target and requested is None:
                     continue
                 try:
                     reserve_snapshot = validated_learning_state(
                         state,
                         result,
                         self.solana.decoder,
-                        requested_at=_stored_datetime(target.get("requested_at")) or now,
+                        requested_at=requested or now,
                         observed_at=now,
                         allow_empty=True,
                     )
                 except ReserveRefreshRejected as exc:
+                    if self.monitor is not None:
+                        self.monitor.reserve("watchdog", state, "rejected", exc)
                     validation.rejected(state.venue, exc)
                     continue
                 except (ValueError, TypeError, KeyError, OverflowError):
                     continue
-                validation.accepted(state.venue)
                 if self.features.apply_validated_watchdog_snapshot(reserve_snapshot):
+                    validation.accepted(state.venue)
                     refreshed.add(mint)
+                    if self.monitor is not None:
+                        self.monitor.reserve(
+                            "watchdog", reserve_snapshot, "applied", accounts=result.get("accounts")
+                        )
+                elif self.monitor is not None:
+                    self.monitor.reserve("watchdog", reserve_snapshot, "not_applied")
 
         receipts: list[FillReceipt] = []
         for mint in refreshed:
@@ -5243,12 +5342,17 @@ class Orchestrator:
             available: bool | None = None
             blockers = list(position.mark_blockers)
             if mint in refreshed and state is not None:
-                if (
+                if position.requires_pool and state.venue != "pump_swap":
+                    blockers = ["migration_route_unconfirmed"]
+                elif (
                     state.reserve_audit
                     and state.reserve_audit.get("economic_state") == "empty_route"
                 ):
                     available = False
                     blockers = ["verified_empty_route"]
+                elif state.reserve_blocker == "no_spendable_quote":
+                    available = False
+                    blockers = [state.reserve_blocker]
                 elif position.market_status.value == "active":
                     available = True
                 elif (state.venue == "pump_swap" or not state.complete) and (
@@ -5391,7 +5495,7 @@ class Orchestrator:
                     title="Paper risk heartbeat recovered from an error",
                     detail=f"{type(exc).__name__}: {exc}",
                 )
-            await self._wait_for_stop(5)
+            await self._wait_for_stop(HEARTBEAT_SECONDS)
 
     def _heartbeat_tick(
         self,
@@ -7909,10 +8013,13 @@ class Orchestrator:
     def _dashboard_decisions(self) -> list[Decision]:
         """Keep fresh positive lanes visible without shipping the high-volume journal."""
 
-        recent = self.database.list_decisions(_UI_RECENT_DECISION_LIMIT)
+        recent = self.database.list_decisions(
+            _UI_RECENT_DECISION_LIMIT, feature_names=_UI_DECISION_VALUE_NAMES
+        )
         positives = self.database.list_decisions_by_actions(
             (DecisionAction.ENTER.value, DecisionAction.WATCH.value),
             _UI_POSITIVE_DECISION_LIMIT,
+            feature_names=_UI_DECISION_VALUE_NAMES,
         )
         selected = {decision.decision_id: decision for decision in recent}
         # A positive checkpoint may already have been superseded. Include the token's actual
@@ -8199,7 +8306,10 @@ class Orchestrator:
                 ):
                     self._ui_leaderboard_cache.pop("profit", None)
                     continue
-                portfolio = self.broker.snapshot(self.risk_mode, persist_peak=False)
+                portfolio = await _joined_to_thread(
+                    self.database.advisory_read,
+                    lambda: self.broker.snapshot(self.risk_mode, persist_peak=False),
+                )
                 current_season_id = self.broker.season_id
             stored = await _joined_to_thread(self.database.list_paper_seasons)
             if generation == self._ui_accounting_generation and self._paper_basis_matches(revision):
@@ -8227,6 +8337,14 @@ class Orchestrator:
                 stored,
                 generation,
             ) = await self._seasons_accounting_basis()
+            totals = leaderboard.get("_closed_history", {}).get("receipts")
+            performance = None
+            if portfolio.initialized and isinstance(totals, ReceiptTotals):
+                performance = totals.report(portfolio)
+                performance["season_id"] = current_season_id
+                performance["order_sample"] = await _joined_to_thread(
+                    self.database.advisory_read, self.database.failed_exit_sample
+                )
             generated_at = datetime.now(UTC)
             seasons: list[dict[str, Any]] = []
             for row in stored:
@@ -8433,6 +8551,7 @@ class Orchestrator:
             result = {
                 "generated_at": generated_at.isoformat(),
                 "seasons": seasons,
+                "performance": performance,
                 "current_profile_fingerprint": current_profile_fingerprint,
                 "current_comparison_key": current_comparison_key,
                 "profiles": profile_summaries,
@@ -8513,6 +8632,7 @@ class Orchestrator:
             closed_rows = list(rows)
             available_rows = closed_history["available_rows"]
             peak_count, peak_sum = closed_history["peak_count"], closed_history["peak_sum"]
+        receipts = closed_history["receipts"] if closed_history is not None else ReceiptTotals()
         history = (
             self.database.iter_fill_contexts(
                 expected_revision=history_revision,
@@ -8523,9 +8643,17 @@ class Orchestrator:
             else self.database.iter_fill_contexts()
         )
         for fill, order, entry, original_order in history:
+            if closed_history is None:
+                receipts.observe(
+                    fill,
+                    quote_currency or self.broker.quote_currency.value,
+                    quote_decimals if quote_decimals is not None else self.broker.quote_decimals,
+                )
             sell = fill if fill.side.value == "sell" else None
             buy = entry if sell is not None else fill
             if buy is None:
+                if sell is not None and closed_history is None:
+                    receipts.close(None, sell, False)
                 continue
             mint = buy.mint
             position = positions_by_mint.get(mint)
@@ -8633,6 +8761,10 @@ class Orchestrator:
             row = rows.pop()
             closed = row["status"] == "closed"
             valid = row["audit_status"] != "invalid"
+            if sell is not None and closed_history is None:
+                receipts.close(buy, sell, valid)
+            elif not valid and closed_history is None:
+                receipts.issues += 1
             summary["open_trades"] += int(not closed)
             summary["invalid_results"] += int(closed and not valid)
             if valid:
@@ -8690,6 +8822,7 @@ class Orchestrator:
             # Reuse immutable closed receipts only at the identical accounting revision.
             # Open values/fees are rebuilt from indexed buys and the fresh position snapshot.
             result["_closed_history"] = {
+                "receipts": receipts,
                 "revision": history_revision,
                 "sort": sort,
                 "limit": limit,

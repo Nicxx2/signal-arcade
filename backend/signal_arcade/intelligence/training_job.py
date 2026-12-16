@@ -100,6 +100,7 @@ def thaw_training_inputs(frozen: tuple[bytes, ...] | bytes) -> TrainingInputs:
 class TrainingOutput:
     models: list[LearningModel] = field(default_factory=list)
     artifacts: list[tuple[ChallengerSkillArtifact, str, bytes | None]] = field(default_factory=list)
+    skips: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -112,6 +113,7 @@ class TrainingJob:
     runtime_context: tuple[Any, ...]
     frozen_inputs: tuple[bytes, ...] | bytes
     phase_seconds: dict[str, float] = field(default_factory=dict)
+    discard_reason: str = "unknown"
 
 
 def release_training_workspace(job: TrainingJob) -> None:

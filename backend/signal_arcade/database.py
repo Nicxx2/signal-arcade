@@ -2088,6 +2088,19 @@ class Database:
                 starting_minor=starting_minor,
             )
 
+    def failed_exit_sample(self) -> dict[str, int | bool]:
+        """Count failed sell orders within a bounded, status-indexed sample."""
+        with self._reader_lock:
+            rows = self._reader_conn.execute(
+                "SELECT side FROM paper_orders WHERE status='failed' "
+                "ORDER BY created_at DESC LIMIT 1001"
+            ).fetchall()
+        return {
+            "failed_exits": sum(row[0] == "sell" for row in rows[:1000]),
+            "failed_orders": min(1000, len(rows)),
+            "truncated": len(rows) > 1000,
+        }
+
     def list_paper_seasons(self) -> list[dict[str, Any]]:
         with self._reader_lock:
             rows = self._reader_conn.execute(
@@ -2392,17 +2405,31 @@ class Database:
             )
         return season_id, updated
 
-    def list_decisions(self, limit: int = 100) -> list[Decision]:
+    @staticmethod
+    def _read_decision(raw: str, feature_names: frozenset[str] | None) -> Decision:
+        # Validate even undisplayed evidence. Project each detached row before the next
+        # decode so a dashboard refresh need not retain two lanes of full snapshots.
+        decision = Decision.model_validate_json(raw)
+        if feature_names is not None:
+            snapshot = decision.feature_snapshot
+            snapshot.values = {k: v for k, v in snapshot.values.items() if k in feature_names}
+        return decision
+
+    def list_decisions(
+        self, limit: int = 100, *, feature_names: frozenset[str] | None = None
+    ) -> list[Decision]:
         with self._reader_lock:
             rows = self._reader_conn.execute(
                 "SELECT record_json FROM decisions ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
-        return [Decision.model_validate_json(row[0]) for row in rows]
+        return [self._read_decision(row[0], feature_names) for row in rows]
 
     def list_decisions_by_actions(
         self,
         actions: Sequence[str],
         limit: int = 100,
+        *,
+        feature_names: frozenset[str] | None = None,
     ) -> list[Decision]:
         """Return a bounded action lane without scanning a burst-sized dashboard payload."""
 
@@ -2424,7 +2451,7 @@ class Database:
                 "ORDER BY created_at DESC,row_order ASC LIMIT ?",
                 (*parameters, limit),
             ).fetchall()
-        return [Decision.model_validate_json(row[0]) for row in rows]
+        return [self._read_decision(row[0], feature_names) for row in rows]
 
     def get_decision(self, decision_id: str) -> Decision | None:
         with self._reader_lock:

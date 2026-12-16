@@ -810,6 +810,10 @@ def _coach_qualification_gates(
     availability = hypothesis.forward_availability_fraction if hypothesis else None
     seasons = hypothesis.forward_season_count if hypothesis else None
     uplift_floor = hypothesis.forward_uplift_lower_bound if hypothesis else None
+    samples = hypothesis.minimum_forward_samples if hypothesis else COACH_MINIMUM_FORWARD_SAMPLES
+    coverage = (
+        hypothesis.minimum_availability_fraction if hypothesis else COACH_MINIMUM_AVAILABILITY
+    )
     return [
         gate(
             "experiment_selected",
@@ -825,9 +829,9 @@ def _coach_qualification_gates(
             "forward_outcomes",
             "New forward outcomes",
             usable,
-            COACH_MINIMUM_FORWARD_SAMPLES,
+            samples,
             ">=",
-            usable is not None and usable >= COACH_MINIMUM_FORWARD_SAMPLES,
+            usable is not None and usable >= samples,
             "count",
             "Only outcomes created after the idea was proposed may support it.",
         ),
@@ -835,9 +839,9 @@ def _coach_qualification_gates(
             "outcome_coverage",
             "Forward outcome coverage",
             availability,
-            COACH_MINIMUM_AVAILABILITY,
+            coverage,
             ">=",
-            availability is not None and availability >= COACH_MINIMUM_AVAILABILITY,
+            availability is not None and availability >= coverage,
             "fraction",
             "Unavailable executable exits prevent an experiment from looking safer than it is.",
         ),

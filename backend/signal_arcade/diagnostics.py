@@ -60,6 +60,7 @@ PROTECTED_EVENTS = ("training", "training_error", "proof")
 MAX_PUBLICATIONS_PENDING = 4
 MAX_PUBLICATION_EVENTS = 7
 OTHER_EVENT_KINDS = (
+    "investigation",
     "collection",
     "collection_expiry",
     "collection_selection",
@@ -265,11 +266,16 @@ class DiagnosticsRecorder:
 
     def collection_due(self, *, early: bool = False) -> bool:
         now = time.monotonic()
-        return bool(
-            self.enabled
-            and now >= self.next_collection_monotonic - (5 if early else 0)
-            and (not early or now - self.previous_monotonic >= 55)
-        )
+        deadline = self.next_collection_monotonic
+        if early:
+            # Compare absolute deadlines. Subtracting fractional origins can
+            # put an exact boundary on the wrong side of 55 or 90 seconds.
+            deadline = (
+                self.previous_monotonic + 55
+                if deadline == self.previous_monotonic + 60
+                else max(deadline - 5, self.previous_monotonic + 55)
+            )
+        return self.enabled and now >= deadline
 
     def collection_attempted(self) -> None:
         # Early collection consumes the next nominal slot, not a new cadence. Late
@@ -281,7 +287,7 @@ class DiagnosticsRecorder:
             self.collection_due(early=True)
             # A long-stalled collector can have a large bucket backlog. Leave that
             # catch-up to its own loop, outside the publication's critical path.
-            and time.monotonic() - self.previous_monotonic <= 90
+            and time.monotonic() <= self.previous_monotonic + 90
             and (
                 sum(item.get("kind") in PROTECTED_EVENTS for item in self.events)
                 + self.pending_publication_events
@@ -484,7 +490,7 @@ class DiagnosticsRecorder:
     def pending_publication_events(self) -> int:
         return sum(len(events) for _, events in self.publications)
 
-    def publication(self, events: list[dict[str, Any] | None]) -> None:
+    def publication(self, events: list[dict[str, Any] | None], *, omitted_proofs: int = 0) -> None:
         """Keep up to four complete groups; overflow is explicit diagnostic loss."""
         if not self.enabled:
             return
@@ -500,9 +506,13 @@ class DiagnosticsRecorder:
             if event.get("kind") not in PROTECTED_EVENTS:
                 self._record_loss("event_input", event)
                 continue
-            value = self._detached_event({**event, "publication": [group, index, len(events)]})
+            value = self._detached_event(
+                {**event, "publication": [group, index, len(events) + omitted_proofs]}
+            )
             if value is not None:
                 retained.append(value)
+        if omitted_proofs:
+            self._record_loss("event_capacity", {"kind": "proof"}, amount=omitted_proofs)
         for event in events[MAX_PUBLICATION_EVENTS:]:
             self._record_loss("event_capacity", event if event is not None else {"kind": "proof"})
         if not retained:
@@ -587,7 +597,10 @@ class DiagnosticsRecorder:
                         self.events[queued] = detached
                         self.optional_coalesced = min(2**53 - 1, self.optional_coalesced + 1)
                 continue
-            if now - collected < 300 or len(self.events) >= 8:
+            # At seven active investigation lanes a five-minute cadence could
+            # add 2,016 rows daily. Keep recent detail available in status.
+            cadence = 1800 if event["kind"] == "investigation" else 300
+            if now - collected < cadence or len(self.events) >= 8:
                 continue
             detached = self._detached_event(event)
             if detached is not None:
@@ -618,10 +631,12 @@ class DiagnosticsRecorder:
                 self.runtime_evidence.collected(event)
         return selected
 
-    def _record_loss(self, reason: str, event: dict[str, Any] | None = None) -> None:
+    def _record_loss(
+        self, reason: str, event: dict[str, Any] | None = None, *, amount: int = 1
+    ) -> None:
         self._loss_since_collection = True
-        self.dropped = min(2**53 - 1, self.dropped + 1)
-        self.loss_reasons[reason] = min(2**53 - 1, self.loss_reasons[reason] + 1)
+        self.dropped = min(2**53 - 1, self.dropped + amount)
+        self.loss_reasons[reason] = min(2**53 - 1, self.loss_reasons[reason] + amount)
         if event is not None:
             kind = event.get("kind")
             category = "other"
@@ -630,7 +645,7 @@ class DiagnosticsRecorder:
             elif isinstance(kind, str) and kind in self.lost_event_categories:
                 category = kind
             self.lost_event_categories[category] = min(
-                2**53 - 1, self.lost_event_categories[category] + 1
+                2**53 - 1, self.lost_event_categories[category] + amount
             )
             if category == "other":
                 detail = (
@@ -639,7 +654,7 @@ class DiagnosticsRecorder:
                     else "unknown"
                 )
                 self.lost_other_event_kinds[detail] = min(
-                    2**53 - 1, self.lost_other_event_kinds[detail] + 1
+                    2**53 - 1, self.lost_other_event_kinds[detail] + amount
                 )
 
     def loss_counts(self) -> dict[str, Any]:
@@ -681,11 +696,11 @@ class DiagnosticsRecorder:
         dropped = self.total_dropped
         uncertain = getattr(self.writer, "uncertain", 0)
         flags = []
-        if self.sequence == 0 or elapsed < 55:
+        if self.sequence == 0 or mono < self.previous_monotonic + 55:
             flags.append("partial_interval")
         if (
             gap
-            or elapsed > 90
+            or mono > self.previous_monotonic + 90
             or self._loss_since_collection
             or dropped > self.previous_dropped
             or uncertain > self.previous_uncertain

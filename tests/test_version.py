@@ -36,9 +36,13 @@ def test_release_versions_stay_aligned() -> None:
     if entry[1] == "Unreleased":
         # Development checkouts must not advertise an unpublished installation image.
         assert f"v{__version__} — development candidate" in readme
-        published = re.search(r"^## (\d+\.\d+\.\d+) - \d{4}-\d{2}-\d{2}$", changelog, re.MULTILINE)
-        assert published is not None and published[1] != __version__
-        install_version = published[1]
-    else:
-        install_version = __version__
-    assert f"image: nicxx2/signal-arcade:{install_version}" in readme
+    from scripts.release import installation
+
+    install_version = installation(readme)
+    dated = re.findall(r"^## (\d+\.\d+\.\d+) - \d{4}-\d{2}-\d{2}$", changelog, re.M)
+    previous = next(version for version in dated if version != __version__)
+    # A follow-up documentation PR may advance both pins only after hosted verification.
+    assert install_version in ({previous} if entry[1] == "Unreleased" else {previous, __version__})
+    image = f"nicxx2/signal-arcade:{install_version}"
+    assert re.findall(r"^\s*image: (nicxx2/signal-arcade:.*)$", readme, re.M) == [image]
+    assert re.findall(r"^SIGNAL_ARCADE_IMAGE=(.*)$", readme, re.M) == [image]

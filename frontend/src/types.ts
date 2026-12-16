@@ -377,6 +377,8 @@ export interface ReadinessGate {
 }
 
 export interface ChallengerSkillStatus {
+  activation_blockers?: string[];
+  promotion_blockers?: string[];
   latest_policy_unchanged?: boolean;
   suspension?: {
     reason: string | null; since: string | null;
@@ -540,6 +542,21 @@ export interface EntryProofIdentity {
 }
 
 export interface ChampionImpactComparison {
+  better_count?: number;
+  worse_count?: number;
+  equal_count?: number;
+  unknown_count?: number;
+  paired_fallback_count?: number | null;
+  exposure?: { added_lamports: number; reduced_lamports: number; higher_loss_count: number } | null;
+  action_outcomes?: Record<string, { profit: number; loss: number; flat: number; unknown: number }> | null;
+  slices?: Array<{
+    group: string;
+    observed_count: number;
+    usable_count: number;
+    mean_advantage: number | null;
+    reference_mean: number | null;
+    supported_mean: number | null;
+  }>;
   actions?: { supported_entry: number; supported_veto: number; fallback: number; unavailable: number } | null;
   cash_reference_mean?: number | null;
   subject: ChallengerSkillStatus["skill"] | "team";
@@ -1137,6 +1154,27 @@ export interface PaperSeason {
 }
 
 export interface Seasons {
+  performance?: {
+    season_id: string;
+    state: "reconciled" | "unreconciled";
+    starting_minor: number;
+    equity_minor: number;
+    cash_minor: number;
+    peak_minor: number;
+    drawdown_minor: number;
+    net_minor: number;
+    realized_minor: number;
+    closed_gross_minor: number | null;
+    closed_fees_minor: number | null;
+    executable_inventory_minor: number;
+    marked_change_minor: number;
+    excluded_cost_minor: number;
+    unavailable_marks: number;
+    current_losing_streak: number | null;
+    longest_losing_streak: number | null;
+    order_sample: { failed_exits: number; failed_orders: number; truncated: boolean };
+    by_model: Record<string, { fills: number; venue_fees_minor: number; network_including_priority_minor: number; unsplit_fills?: number }>;
+  } | null;
   generated_at: string;
   seasons: PaperSeason[];
   current_profile_fingerprint: string | null;

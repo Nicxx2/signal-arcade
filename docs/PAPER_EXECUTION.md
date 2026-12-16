@@ -75,10 +75,38 @@ scaled entry additionally requires market integrity to remain clean.
 
 ## Price and rounding
 
-Pump curve and PumpSwap offset-AMM states are quoted with integer constant-product arithmetic.
-Buys round conservatively and cannot exceed real reserves. Sells deduct observed/configured
-protocol fees plus simulated network and priority fees. Marks use the executable sell-side
-estimate, so opening equity immediately reflects round-trip friction.
+The `pump-native-v2` calculator prices supported Pump and PumpSwap observations in
+integer base units. Sizing, learning trials, AI outcomes, position marks and execution
+use the same [quote contract](PUMP_COMPATIBILITY.md). Strategy scores still use estimates.
+Only an executable quote can produce a fill. A selected SOL amount converts to lamports by
+decimal truncation. An order reserves its trade budget plus the simulated network and
+priority charge. A buy spends the actual debit, leaving any unused budget with the buyer.
+
+- Each leg rounds LP, protocol and creator charges up separately. The historical field
+  `protocol_fee_lamports` is the **sum** of those charges. The versioned receipt gives the
+  split, including the buyback slice when available. Redistribution incurs no extra charge.
+- A sell rounds gross output down. Pricing uses effective reserves. Spendable quote must
+  cover gross less retained LP fees. Wallet proceeds subtract all component fees and one
+  network charge. A zero or negative net exit cannot produce a mark or a fill.
+- A crossing buy records both legs in one fill. Each uses the curve schedule and the
+  combined transaction incurs one network charge. The paper engine never synthesises
+  a wallet identity, account balance or second market observation.
+
+### Orders and receipts across upgrades
+
+Orders keep their original side, size, reservation, eligibility time and risk checks.
+An eligible pending order uses the **execution-time** calculator and current verified inputs.
+A pending sell closes the original inventory against its saved book cost. A historical
+zero sell request denotes the whole holding. The engine cannot silently sell a different
+nonzero quantity. Existing cancellation, expiry and maintenance rules still apply. A
+stopped engine cancels pending orders on ordinary startup.
+
+`constant-product-v1` remains the historical recipe and the simulator for non-chain
+demo data. It uses aggregate buy rounding. Receipt replay selects the stored model
+and fee recipe together and never consults today's settings. Unknown versions or absent
+provenance cannot prove a match. Keep a verified pre-upgrade backup. A strict older
+reader may reject new evidence recording a completed curve's pool requirement. Restore
+the matching pre-upgrade data for rollback instead of editing the journal.
 
 Every receipt records gross quote amount, token units, protocol fee, network fee, price impact,
 latency, triggering event, venue, and its assumptions. New receipts also embed the exact reserve
@@ -267,3 +295,11 @@ recognizes both v2 and v3 terminal policies but never merges their comparison gr
 MEV ordering, leader geography, RPC propagation gaps, compute-unit variability, account creation
 rent, route competition, blockhash expiry, transaction failure, and malicious UI/metadata effects
 can make real execution worse. V2 must model and validate these before any live capability exists.
+
+## Reading reconciled results
+
+Results reconciles aggregate paper receipts with cash and inventory. A transfer of
+one lamport between creator and protocol fees can leave the aggregate unchanged.
+Check the individual receipt's fee replay to verify the split against its recorded
+recipe. Missing historical proof stays unavailable. Fees already included in the
+net account result must not be subtracted a second time.

@@ -203,7 +203,10 @@ class DiagnosticsStore:
             self.page_size = int(page_size)
             self.connection.execute(f"PRAGMA max_page_count={CLEAN_BYTES // page_size}")
             if version == 0:
+                # Publish the schema and version together. Closing an interrupted
+                # transaction leaves a pristine, retryable store.
                 self.connection.executescript("""
+                    BEGIN IMMEDIATE;
                     CREATE TABLE intervals (
                         tier INTEGER NOT NULL, boot TEXT NOT NULL, seq INTEGER NOT NULL,
                         at REAL NOT NULL, until_at REAL NOT NULL, payload BLOB NOT NULL,
@@ -223,6 +226,7 @@ class DiagnosticsStore:
                     CREATE INDEX boot_end ON boots(ended);
                     CREATE TABLE metadata (key TEXT PRIMARY KEY, value REAL NOT NULL);
                     PRAGMA user_version=1;
+                    COMMIT;
                 """)
             meta = dict(self.connection.execute("SELECT key,value FROM metadata"))
             self.early_evictions = int(meta.get("early_evictions", 0))
@@ -233,6 +237,8 @@ class DiagnosticsStore:
                 self.connection.execute("SELECT tier,count(*) FROM intervals GROUP BY tier")
             )
             self.event_count = self.connection.execute("SELECT count(*) FROM events").fetchone()[0]
+            self.removed = dict.fromkeys(("minute", "hour", "event"), 0)
+            self.omitted = 0
         except BaseException:
             self.connection.close()
             raise
@@ -392,6 +398,11 @@ class DiagnosticsStore:
                     ("retired_boot_before", retired_boot_before),
                 ],
             )
+        # Report deletions only once committed. These counters restart on store open.
+        self.removed["minute"] += self.counts.get(0, 0) + 1 - counts[0]
+        self.removed["hour"] += self.counts.get(1, 0) + int(old is None) - counts[1]
+        self.removed["event"] += self.event_count + len(packed_events) - event_count
+        self.omitted += omitted_events
         self.retention_at, self.early_evictions = retention, early
         self.counts, self.event_count = counts, event_count
         self.boot_count, self.retired_boot_before = boot_count, retired_boot_before
@@ -418,7 +429,7 @@ class DiagnosticsStore:
         )
 
     def status(self) -> dict[str, Any]:
-        ranges = {}
+        ranges: dict[str, Any] = {"event": {"rows": self.event_count}}
         for tier, label in ((0, "minute"), (1, "hour")):
             first = self.connection.execute(
                 "SELECT at FROM intervals WHERE tier=? ORDER BY at LIMIT 1", (tier,)
@@ -437,6 +448,8 @@ class DiagnosticsStore:
             "error": None,
             "bytes": owned_bytes(self.directory),
             "ranges": ranges,
+            "removed_since_open": dict(self.removed),
+            "omitted_events_since_open": self.omitted,
             "early_evictions": self.early_evictions,
             "write_seconds": getattr(self, "last_write_seconds", None),
         }
@@ -473,7 +486,19 @@ def _read_records(
             return int(deadline_expired)
 
         connection.set_progress_handler(expired, 1000)
-        if connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA:
+        # Inspect the version and catalog on one snapshot. Files can exist before
+        # the first schema commit. Exports must never certify this as empty history.
+        connection.execute("BEGIN")
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if (
+            version == 0
+            and not connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        ):
+            if require_existing:
+                raise DiagnosticsReadError("diagnostics_initializing")
+            # An optional local page has the same pre-publication semantics as an absent file.
+            return []
+        if version != SCHEMA:
             raise DiagnosticsReadError("diagnostics_schema_unsupported")
         rows: list[tuple[Any, ...]] = []
         cursor = connection.execute(query, parameters)

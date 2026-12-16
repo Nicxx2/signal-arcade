@@ -117,6 +117,7 @@ def build_execution_activity(
                 or close.token_units != entry.token_units
                 or close.account_currency != entry.account_currency
                 or close.account_decimals != entry.account_decimals
+                or close.execution_model_version != entry.execution_model_version
             ):
                 group["unresolved_count"] += 1
                 continue
