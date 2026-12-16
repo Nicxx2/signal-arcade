@@ -10,6 +10,7 @@ HORIZON_PARTS = frozenset(
     HORIZONS[start:end] for start in range(len(HORIZONS)) for end in range(start + 1, 6)
 )
 OPTIONAL_LANES = {
+    "investigation": ("route", "outcome", "settlement", "training", "cost", "trials", "assessment"),
     "collection": ("discovery", "policy"),
     "collection_expiry": ("discovery", "policy"),
     "collection_selection": ("discovery", "policy"),
@@ -26,6 +27,7 @@ OPTIONAL_LANES = {
 }
 CUMULATIVE_REPORTS = frozenset(
     {
+        "investigation",
         "collection",
         "collection_expiry",
         "diagnostic_loss",

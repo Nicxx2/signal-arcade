@@ -172,3 +172,45 @@ def test_inflight_history_read_keeps_one_season_when_writer_rotates(tmp_path):
         assert database.list_decisions_by_actions(("enter", "watch")) == [fresh]
     finally:
         database.close()
+
+
+def test_projected_decision_reads_validate_all_values_and_preserve_saved_evidence(tmp_path):
+    from pydantic import ValidationError
+    from signal_arcade.models import DataValue
+
+    database = Database(tmp_path / "journal.sqlite3")
+    try:
+        saved = decision(1, DecisionAction.ENTER)
+        for key in ("age_seconds", "other"):
+            saved.feature_snapshot.values[key] = DataValue(
+                value=0,
+                unit="s",
+                as_of=saved.created_at,
+                sources=[],
+                freshness_seconds=0,
+                quality=1,
+            )
+        database.save_decision(saved)
+        names = frozenset({"age_seconds", "market_freshness"})
+        recent = database.list_decisions(feature_names=names)
+        positive = database.list_decisions_by_actions(("enter",), feature_names=names)
+        assert recent == positive
+        assert recent[0].feature_snapshot.values == {
+            "age_seconds": saved.feature_snapshot.values["age_seconds"]
+        }
+        assert (
+            database.list_decisions() == database.list_decisions_by_actions(("enter",)) == [saved]
+        )
+        assert database.get_decision(saved.decision_id) == saved
+
+        with database._lock, database._conn:
+            database._conn.execute(
+                "UPDATE decisions SET record_json=json_set(record_json, "
+                "'$.feature_snapshot.values.other.quality', 2)"
+            )
+        with pytest.raises(ValidationError, match="other.quality"):
+            database.list_decisions(feature_names=names)
+        with pytest.raises(ValidationError, match="other.quality"):
+            database.list_decisions_by_actions(("enter",), feature_names=names)
+    finally:
+        database.close()

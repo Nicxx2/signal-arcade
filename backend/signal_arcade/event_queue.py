@@ -7,9 +7,17 @@ import heapq
 from collections import deque
 from threading import RLock
 
+from .investigation import Investigation
 from .models import MarketEvent
 
 QueuedEvent = tuple[int, int, MarketEvent]
+
+
+def _sample_ordinary(sequence: int) -> bool:
+    # One per 64 sequence numbers. Visit every phase of a recurring 64-event
+    # burst once per 4096, shifting the pattern again in the following block.
+    block = sequence >> 6
+    return (sequence ^ (block * 37) ^ (block >> 6)) & 63 == 63
 
 
 class SeasonEventQueue(asyncio.PriorityQueue[QueuedEvent]):
@@ -25,6 +33,7 @@ class SeasonEventQueue(asyncio.PriorityQueue[QueuedEvent]):
                 break
 
     def __init__(self, maxsize: int) -> None:
+        self.monitor: Investigation | None = None
         self._boundary_lock = RLock()
         self.boundary: int | None = None
         self._pending_sequences: set[int] = set()
@@ -65,6 +74,8 @@ class SeasonEventQueue(asyncio.PriorityQueue[QueuedEvent]):
             self._pending_sequences.add(sequence)
             later = int(self.boundary is not None and sequence > self.boundary)
             heapq.heappush(self._queue, (later, priority, sequence, event))
+            if self.monitor is not None and (priority == 0 or _sample_ordinary(sequence)):
+                self.monitor.queue(sequence, priority, True)
 
     def put_nowait(self, item: QueuedEvent) -> None:
         with self._boundary_lock:
@@ -103,6 +114,8 @@ class SeasonEventQueue(asyncio.PriorityQueue[QueuedEvent]):
         with self._boundary_lock:
             _, priority, sequence, event = heapq.heappop(self._queue)
             self._dequeued_sequences.append(sequence)
+            if self.monitor is not None and (priority == 0 or _sample_ordinary(sequence)):
+                self.monitor.queue(sequence, priority, False)
             return priority, sequence, event
 
     def empty(self) -> bool:
