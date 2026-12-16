@@ -4,6 +4,51 @@ Signal Arcade uses semantic versions. Within the paper-trading generation, featu
 `1.x.0` and compatible fixes or fine tuning use `1.x.x`. Live execution is outside V1's scope and
 would require a deliberate V2 release.
 
+## 1.11.0 - Unreleased
+
+This paper-only release updates Pump and PumpSwap pricing, retries failed learning
+writes and shows how Champion decisions compare with Baseline after costs.
+It adds an optional restricted reader for diagnostic investigations.
+
+### Markets and paper execution
+
+- Recognise the reviewed 17-byte Pump Global extension alongside older account
+  layouts. Decode updated Pump and PumpSwap events and validate reserves together.
+- Price native SOL curves and wrapped SOL pools with venue-specific integer rounding.
+  Separate signed virtual reserves from spendable liquidity and account for accrued
+  fees, retained LP fees, creator rates and creation-slot restrictions.
+- Show trading fees separately from network and priority charges. A supported
+  two-leg migration buy incurs one simulated network and priority charge. Incomplete
+  evidence can prevent a quote or fill, including at migration. Keep PumpSwap
+  side restrictions through ordinary trades and check funding to the lamport.
+
+### Learning and results
+
+- Check expiring observations sooner within their original windows. Eligible Policy
+  skills can train while Discovery waits for evidence. Qualification, risk limits
+  and provider budgets stay in place.
+- See why a Champion is inactive, when Baseline took over and how paired decisions
+  compare after costs. Results separate actual paper gains and losses from relative
+  improvement and show how unavailable inventory marks can affect drawdown.
+  Comparisons use original costs and proceeds, including exceptional winners.
+  Missing evidence stays visible. Check receipt replay separately from cash totals.
+
+### Operation and upgrades
+
+- Investigate recording gaps and overlapping history with an optional read-only
+  credential. Improve idle connection shutdown, database startup and dashboard
+  reads. Refine mobile charts and navigation and update development dependencies.
+- **Before upgrading**, prepare for maintenance, wait for Ready, stop the stack and
+  verify a full backup. Preparation cancels unfilled orders. An eligible order
+  restored outside maintenance needs fresh evidence and uses execution-time rules.
+- Keep existing settings, seasons, positions and learning history. Older receipts
+  replay under their original rules. Champions may need fresh proof and
+  requalification. Roll back only with the previous image and its matching backup.
+
+Market support is limited to verified routes. Bursts can still delay processing,
+and retained evidence needs disk space. Local tests cannot establish live coverage
+or future profitability.
+
 ## 1.10.12 - 2026-09-27
 
 - Build static frontend assets on the builder's native platform and share them across
