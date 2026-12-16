@@ -15,7 +15,7 @@ is interrupted, preserve the interrupted volume before retrying with the same bu
 If validation fails, stop and investigate. For rollback, restore the previous image
 and its matching pre-upgrade data together. Keep the newer data separate.
 
-## From v1.10.12 to the v1.11.0 candidate
+## From v1.10.12 to v1.11.0
 
 Test a copy first. Use the published image from the [installation guide](../README.md)
 until the new numeric image and its multi-platform digest have been verified.

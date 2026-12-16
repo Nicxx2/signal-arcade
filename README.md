@@ -1,4 +1,4 @@
-# 🧠 Signal Arcade v1.11.0 — development candidate
+# 🧠 Signal Arcade v1.11.0
 
 **A local-first Solana paper-trading lab where every decision leaves evidence.**
 
@@ -6,7 +6,7 @@ Watch Pump and PumpSwap markets, explore why a trade was accepted or skipped, an
 the result after simulated costs. Try the synthetic market with no provider key or local
 AI model. Compare forecasts with what happened next, including the losses.
 
-[![Development version](https://img.shields.io/badge/version-v1.11.0--dev-7568ff)](CHANGELOG.md)
+[![Source version](https://img.shields.io/badge/version-v1.11.0-7568ff)](CHANGELOG.md)
 [![Paper only](https://img.shields.io/badge/mode-paper%20only-20c997)](https://github.com/Nicxx2/signal-arcade)
 [![Docker image](https://img.shields.io/badge/docker-nicxx2%2Fsignal--arcade-2496ed?logo=docker&logoColor=white)](https://hub.docker.com/r/nicxx2/signal-arcade)
 [![License](https://img.shields.io/badge/license-MIT-a78bfa)](https://github.com/Nicxx2/signal-arcade/blob/main/LICENSE)
@@ -72,15 +72,15 @@ Keep provider secrets, backups and diagnostic exports outside the checkout.
 
 ![Synthetic Arena with a falling equity chart and a warning that one position lacks a fresh executable mark](docs/screenshots/demo/arena.png)
 
-*Isolated synthetic demo from the working source. The warning explains why the latest
+*Isolated synthetic demo from v1.11.0. The warning explains why the latest
 indication exceeds executable equity. An unavailable mark can deepen drawdown without
 a sale.*
 
 <details>
 <summary>Explore Learning Lab on mobile and the season cost breakdown</summary>
 
-These captures use the same isolated synthetic demo. The working source includes
-comparison and reconciliation views beyond the published image.
+These captures use the same isolated synthetic demo. The comparison and
+reconciliation views shown here require v1.11.0 or later.
 
 <img src="docs/screenshots/demo/learning-mobile.png" width="320" alt="Mobile Learning Lab separating Baseline, Challenger and the optional AI Coach in demo mode">
 
@@ -193,7 +193,7 @@ See the [local workload guide](docs/LOCAL_BASELINE.md) for controlled comparison
 | Research | [Learning and Champions](docs/LEARNING.md) · [Local AI and accelerators](docs/LOCAL_AI.md) |
 | Operations | [Diagnostics](docs/DIAGNOSTICS_HISTORY.md) · [Read-only investigation from source](docs/INVESTIGATION.md) · [Recovery](docs/UPGRADES.md) |
 
-**In this candidate** · Updated Pump and PumpSwap support, clearer Champion evidence
+**New in v1.11.0** · Updated Pump and PumpSwap support, clearer Champion evidence
 and fee-inclusive results. See the [changelog](CHANGELOG.md) for upgrade notes.
 
 ## 🤝 Community

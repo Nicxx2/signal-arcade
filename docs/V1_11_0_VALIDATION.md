@@ -1,9 +1,9 @@
-# Signal Arcade v1.11.0 candidate validation
+# Signal Arcade v1.11.0 release validation
 
-This feature release is **Unreleased**. The first candidate used the working version
-v1.10.13. Retain the [earlier validation](V1_10_13_VALIDATION.md) and
-[consolidated checklist](V1_10_13_PLAN.md) as the baseline for these additional checks.
-The [changelog](../CHANGELOG.md) supplies the draft release text.
+The first candidate used the working version v1.10.13. The
+[earlier validation](V1_10_13_VALIDATION.md) and [consolidated checklist](V1_10_13_PLAN.md)
+provide the baseline for these additional checks. The [changelog](../CHANGELOG.md)
+supplies the GitHub Release notes.
 
 ## Corrective checks
 
