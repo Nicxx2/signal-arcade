@@ -36,7 +36,7 @@ import {
   Wifi,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "./api";
 import { ArenaProvider, ArenaSkillButton, ArenaRecapButton } from "./championArena/ArenaEntry";
 import { ChampionRecordPortrait } from "./championArena/FighterPortrait";
@@ -51,7 +51,6 @@ import { latestDecisionsByMint, organizeDecisions } from "./decisionView";
 import { EquityChart } from "./EquityChart";
 import SeasonStrategy from "./SeasonStrategy";
 import { SkillSuspension } from "./SkillSuspension";
-import { ChampionImpact } from "./ChampionImpact";
 import { StatusPanel } from "./StatusPanel";
 import { friendlyError, marketHealthDetail, reserveValidationDetail, useSystemStatus } from "./systemStatus";
 import type { IssueScope } from "./systemStatus";
@@ -87,6 +86,10 @@ import type {
 } from "./types";
 
 type Tab = "arena" | "decisions" | "leaderboard" | "learning" | "replay" | "settings";
+const ChampionImpact = lazy(() => import("./ChampionImpact")
+  .then(({ ChampionImpact }) => ({ default: ChampionImpact }))
+  .catch(() => ({ default: () => <p role="status">Champion comparison unavailable. Reload to try again.</p> })));
+
 const RISK_MODES: RiskMode[] = ["safe", "balanced", "aggressive"];
 const EXPECTED_RESTART_KEY = "signal-arcade-expected-restart-until";
 const DISMISSED_MAINTENANCE_NOTICE_KEY = "signal-arcade-dismissed-maintenance-notice-v1";
@@ -1332,7 +1335,7 @@ function Arena({ snapshot, totalPnl, setRisk, setSeasonAutomation, setupPortfoli
   return (
     <>
       <section className="page-heading">
-        <div><span className="eyebrow"><Radio size={14} /> The Arena</span><h1>Your strategy, playing forward.</h1><p>Real market observations. Virtual {portfolio.quote_currency}. Every assumption visible.</p></div>
+        <div><span className="eyebrow"><Radio size={14} /> The Arena</span><h1>Your strategy, playing forward.</h1><p>{snapshot.demo_mode ? "Simulated" : "Real"} market observations. Virtual {portfolio.quote_currency}. Every assumption visible.</p></div>
         <div className={`engine-control ${snapshot.running ? "running" : "stopped"}`}><div><strong><span />{executionAuditQuarantined ? "Paper engine audit-paused" : profileTransition ? "Changing season profile" : `Paper engine ${snapshot.running ? "running" : "stopped"}`}</strong><small>{executionAuditQuarantined ? "This preserved season cannot trade or qualify learning until a clean new season starts." : profileTransition ? "New entries are paused while the old season safely settles." : snapshot.running ? "Analyzing and managing the paper portfolio." : portfolio.positions.length ? "Positions are preserved and still marked from fresh data." : "No new paper decisions or fills will occur."}</small></div><button onClick={() => void setEngineRunning(!snapshot.running)} disabled={busy || profileTransition || executionAuditQuarantined}>{executionAuditQuarantined ? <ShieldAlert size={15} /> : profileTransition ? <RotateCcw size={15} /> : snapshot.running ? <Pause size={15} /> : <Play size={15} />}{executionAuditQuarantined ? "Audit hold" : profileTransition ? "Settling" : snapshot.running ? "Stop" : hasHistory ? "Resume" : "Start"}</button></div>
       </section>
 
@@ -1780,6 +1783,23 @@ function readinessValue(gate: ReadinessGate, value: number | boolean | null): st
   return Number.isInteger(value) ? value.toLocaleString() : value.toFixed(2);
 }
 
+function SkillChecks({ gates, role, blockers, promotion }: { gates: ReadinessGate[]; role: string; blockers?: string[]; promotion?: string[] }) {
+  const [expanded, setExpanded] = useState(false);
+  return <details className="proof-breakdown" onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary>{role} checks and permission</summary>
+    {expanded && <>
+      {blockers?.length ? <p>Champion influence · {blockers.join(" · ")}</p> : null}
+      {promotion?.length ? <p>Last contest check · {promotion.join(" · ")}</p> : null}
+      <ul>{gates.map(gate => <li key={gate.id}>
+        <strong>{gate.label} · {gate.state === "passed" ? "Passed" : gate.state === "not_met" ? "Unmet" : "Evidence incomplete"}</strong>
+        <span>{readinessValue(gate, gate.current)} {gate.comparison} {readinessValue(gate, gate.target)}</span>
+        {gate.state !== "passed" && <span>{gate.detail}</span>}
+      </li>)}</ul>
+      <p>Checks use full precision. A qualified candidate may still be waiting for a contest or for permission to help.</p>
+    </>}
+  </details>;
+}
+
 function ReadinessGates({ gates, emptyCopy }: { gates: ReadinessGate[]; emptyCopy: string }) {
   if (!gates.length) {
     return <p className="readiness-empty"><ShieldCheck size={14} />{emptyCopy}</p>;
@@ -2173,7 +2193,9 @@ function LearningLabContents({ snapshot, setChampionParticipation, setLearningMo
         <button type="button" onClick={() => setActiveView("challenger")}><span>Statistical Challenger</span><strong>{challengerState}</strong><small>{challengerOverviewSummary(learning)}</small><em>Open Challenger <ChevronRight size={12} /></em></button>
         <button type="button" onClick={() => setActiveView("coach")}><span>Local AI Lab</span><strong>{snapshot.ai_lab.mode === "guarded" ? "Legacy critic" : title(snapshot.ai_lab.mode)} · {coachState}</strong><small>{snapshot.ai_lab.mode === "guarded" ? "Entry vetoes allowed · Coach research stays separate" : "Coach + saved reviews · no direct trade influence"}</small><em>Open AI Coach <ChevronRight size={12} /></em></button>
       </section>
-      <ChampionImpact learning={learning} seasonId={snapshot.season_context?.season_id ?? null} profile={snapshot.season_profile?.profile_fingerprint ?? null} serverTime={snapshot.server_time} />
+      <Suspense fallback={<p role="status">Loading Champion comparison…</p>}>
+        <ChampionImpact learning={learning} seasonId={snapshot.season_context?.season_id ?? null} profile={snapshot.season_profile?.profile_fingerprint ?? null} serverTime={snapshot.server_time} />
+      </Suspense>
       <div className="learning-overview-note"><ShieldCheck size={15} /><span><strong>The Baseline acts; the others must earn trust.</strong><small>Challenger and local AI evidence stays separate, measurable, bounded, and reversible.</small></span></div>
     </>}
 
@@ -2223,10 +2245,11 @@ function LearningLabContents({ snapshot, setChampionParticipation, setLearningMo
 
       {skillStatuses.length > 0 && <section className="challenger-skill-grid" aria-label="Challenger skills">
         {skillStatuses.map((skill) => {
-          const passed = skill.gates.filter((gate) => gate.state === "passed").length;
           const candidate = skill.testing_candidate ?? skill.latest_candidate;
+          const gates = !skill.gate_artifact_version || skill.gate_artifact_version === candidate?.version ? skill.gates : [];
+          const passed = gates.filter((gate) => gate.state === "passed").length;
           const latestSkillEvent = championJourney.find((event) => event.skill === skill.skill);
-          const waitingGate = skill.gates.find((gate) => gate.state !== "passed") ?? null;
+          const waitingGate = gates.find((gate) => gate.state !== "passed") ?? null;
           const candidateIsChampion = Boolean(candidate && candidate.version === skill.champion?.version);
           const candidateRole = skill.testing_version ? "Contender" : candidateIsChampion ? "Champion" : "Candidate";
           const candidateLabel = skill.testing_version
@@ -2279,8 +2302,9 @@ function LearningLabContents({ snapshot, setChampionParticipation, setLearningMo
               {candidate && <LearningFitDetails artifact={candidate} />}
               {skill.skill === "exit" && <p>{candidate?.recipe_version === "exit-context-v1" || skill.champion?.recipe_version === "exit-context-v1" ? "Contextual timing learns from entry conditions. New positions keep a frozen review choice while permission and health remain valid. " : ""}Exit proof compares fee-inclusive checkpoint values. Actual exits also follow current signals and Baseline safety rules.</p>}
             </details>}
+            {gates.length > 0 && <SkillChecks gates={gates} role={candidateRole} blockers={skill.activation_blockers} promotion={skill.promotion_blockers} />}
             <ArenaSkillButton skill={skill.skill} />
-            <footer><span title={skill.gate_artifact_version ?? candidate?.version}>{passed} / {skill.gates.length} {candidateRole === "Champion" ? "Champion" : candidateRole.toLowerCase()} gates</span><span>{battleProgress}{(skill.pending_versions?.length ?? 0) > 0 ? ` · ${skill.pending_versions!.length} queued` : ""}</span></footer>
+            <footer><span title={skill.gate_artifact_version ?? candidate?.version}>{gates.length ? `${passed} / ${gates.length} ${candidateRole === "Champion" ? "Champion" : candidateRole.toLowerCase()} gates` : "Checks unavailable"}</span><span>{battleProgress}{(skill.pending_versions?.length ?? 0) > 0 ? ` · ${skill.pending_versions!.length} queued` : ""}</span></footer>
           </article>;
         })}
       </section>}
@@ -2680,7 +2704,7 @@ function LeaderboardView({ explain, reportIssue, resolveIssue }: {
     <section className="page-heading leaderboard-heading">
       <div><span className="eyebrow"><Trophy size={14} /> Results board</span><h1>{view === "trades" ? "Wins, losses, and the evidence behind them." : "Is the strategy improving each season?"}</h1><p>{view === "trades" ? "Review this season's net-of-fee paper trades, then open the exact saved entry and exit evidence." : "Compare like-for-like bankrolls, profiles, and accounting rules while keeping every season scorecard available."}</p></div>
       <div className="results-controls">
-        <div className="results-view-tabs" aria-label="Results view">
+        <div className="results-view-tabs" role="group" aria-label="Results view">
           <button className={view === "trades" ? "active" : ""} aria-pressed={view === "trades"} onClick={() => setView("trades")}>Trades</button>
           <button className={view === "seasons" ? "active" : ""} aria-pressed={view === "seasons"} onClick={() => setView("seasons")}>Seasons</button>
         </div>
@@ -2723,6 +2747,25 @@ function LeaderboardView({ explain, reportIssue, resolveIssue }: {
     </div>
     </>}
   </>;
+}
+
+function SeasonPerformance({ season, report }: { season: PaperSeason; report: SeasonsData["performance"] }) {
+  if (!report || report.season_id !== season.season_id) return null;
+  const amount = (n: number | null) => n !== null && Number.isSafeInteger(n) ? money(n, season.quote_currency, season.quote_decimals) : "Unknown";
+  const sample = report.order_sample;
+  return <details className="card proof-breakdown performance-detail">
+    <summary>Current season · Equity, costs and drawdown</summary>
+    <p>Started at {amount(report.starting_minor)} · Equity {amount(report.equity_minor)} · Net {amount(report.net_minor)} · Peak {amount(report.peak_minor)} · Below peak by {amount(report.drawdown_minor)}</p>
+    <p>Reconciliation checks account totals. Individual fee splits require separate receipt replay.</p>
+    {report.state === "reconciled" ? <>
+      <p>Gross result on closed trades · {amount(report.closed_gross_minor)}. After {amount(report.closed_fees_minor)} in fees the realized result was {amount(report.realized_minor)}. Price impact is already in the fills.</p>
+      <p>Cash {amount(report.cash_minor)} · Executable inventory {amount(report.executable_inventory_minor)} · Change on marked positions {amount(report.marked_change_minor)}</p>
+      <p>{report.unavailable_marks} {report.unavailable_marks === 1 ? "unavailable mark excludes" : "unavailable marks exclude"} {amount(report.excluded_cost_minor)} of entry cost from equity. Missing marks can deepen drawdown without a realized loss.</p>
+      <p>Consecutive losing closes · {report.current_losing_streak} now · {report.longest_losing_streak} longest. Failed exits · {sample.failed_exits} among {sample.truncated ? "the latest " : ""}{sample.failed_orders} failed {sample.failed_orders === 1 ? "order" : "orders"}.</p>
+      {Object.entries(report.by_model).map(([name, row]) => <p key={name}>{name} · {row.fills} {row.fills === 1 ? "fill" : "fills"} including open entries · Venue fees {amount(row.venue_fees_minor)} · Network including priority {amount(row.network_including_priority_minor)}.</p>)}
+      <p>Receipt totals reconcile to the paper account. Costs are already included. The current breakdown cannot establish the sequence of losses from peak equity.</p>
+    </> : <p role="status">Receipt totals could not be reconciled with the account. Attribution and loss streaks are unavailable.</p>}
+  </details>;
 }
 
 function SeasonsView({ reportIssue, resolveIssue }: {
@@ -2832,12 +2875,10 @@ function SeasonsView({ reportIssue, resolveIssue }: {
   const derivedComparisonGroups = deriveSeasonComparisonGroups(data.seasons);
   const comparisonGroups = data.comparison_groups?.length
     ? data.comparison_groups.map((group) => ({
-      ...derivedComparisonGroups.find(
-        (derived) => derived.comparison_key === group.comparison_key,
-      ),
+      ...derivedComparisonGroups.get(group.comparison_key),
       ...group,
     }))
-    : derivedComparisonGroups;
+    : sortedComparisonGroups(derivedComparisonGroups);
   const currentSeason = data.seasons.find((season) => season.status === "current") ?? null;
   const currentComparisonKey = data.current_comparison_key
     ?? (currentSeason ? seasonComparisonKey(currentSeason) : null);
@@ -2949,7 +2990,7 @@ function SeasonsView({ reportIssue, resolveIssue }: {
     ? completedWinRates.reduce((total, value) => total + value, 0) / completedWinRates.length
     : null;
   return <>
-    <section className="season-profile-filter card">
+    <section className="season-profile-filter card" aria-label="Compare seasons">
       <div><span>Compare seasons</span><strong>{mixedHistory ? `${filteredCurrency ? `All ${filteredCurrency}` : "All seasons"} · mixed settings` : seasonComparisonGroupLabel(selectedComparison)}</strong><small>{mixedHistory ? "These scorecards remain visible, but bankroll, policy or boundary differences hide aggregate improvement claims." : legacyHistory ? "Exact boundary accounting is unavailable or unsupported for this history; comparison claims stay hidden." : "Every comparison statistic uses the same currency, starting bankroll, exact profile and terminal policy."}</small></div>
       <div className="season-comparison-control"><span id="season-comparison-control-label">Season comparison</span><button ref={comparisonPickerTriggerRef} type="button" className="season-comparison-trigger" aria-labelledby="season-comparison-control-label" aria-haspopup="dialog" aria-expanded={comparisonPickerOpen} onClick={() => setComparisonPickerOpen(true)}><span><strong>{selectedPickerOption?.label ?? "Choose comparison"}</strong><small>{selectedPickerOption?.detail ?? "Select retained season history"}</small></span><ChevronDown size={15} /></button></div>
       {comparisonPickerOpen && <div className="season-comparison-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeComparisonPicker(); }}><section ref={comparisonPickerDialogRef} className="season-comparison-dialog" role="dialog" aria-modal="true" aria-labelledby="season-comparison-title" aria-describedby="season-comparison-copy" tabIndex={-1}><header><div><strong id="season-comparison-title">Choose season comparison</strong><small id="season-comparison-copy">Exact strategy and accounting generations remain separate.</small></div><button type="button" aria-label="Close season comparison" onClick={closeComparisonPicker}><X size={16} /></button></header><div className="season-comparison-options">{comparisonPickerSections.map((section) => <section key={section.label} aria-label={section.label}><h3>{section.label}</h3><div role="radiogroup" aria-label={section.label}>{section.options.map((option) => <button type="button" role="radio" aria-checked={normalizedProfileFilter === option.value} className={normalizedProfileFilter === option.value ? "selected" : ""} key={option.value} onClick={() => { setProfileFilter(option.value); setHistoryLimit(20); closeComparisonPicker(); }}><span><strong>{option.label}</strong><small>{option.detail}</small></span>{normalizedProfileFilter === option.value && <Check size={16} />}</button>)}</div></section>)}</div></section></div>}
@@ -2963,6 +3004,7 @@ function SeasonsView({ reportIssue, resolveIssue }: {
       <Stat label="Average win rate" value={comparisonClaimsHidden || averageWinRate === null ? "—" : percent(averageWinRate)} hint={mixedHistory ? "Select one comparison" : legacyHistory ? "Exact policy unknown" : "Comparable seasons"} />
     </section>
     {excludedCompletedCount > 0 && <div className="season-comparison-note"><ShieldCheck size={15} /><span>{excludedCompletedCount} manual, empty, legacy, or provider-unknown season{excludedCompletedCount === 1 ? " is" : "s are"} retained below but excluded from best-season and performance comparisons.</span></div>}
+    {currentSeason && orderedSeasons.includes(currentSeason) && <SeasonPerformance season={currentSeason} report={data.performance} />}
     <section className="season-overview-grid">
       <article className="card season-chart-card">
         <div className="season-card-heading">
@@ -3153,7 +3195,7 @@ function SeasonHistoryChart({ seasons }: { seasons: PaperSeason[] }) {
   </div>;
 }
 
-function SeasonRow({ season }: { season: PaperSeason }) {
+const SeasonRow = memo(function SeasonRow({ season }: { season: PaperSeason }) {
   const ending = season.ending_equity_minor;
   const winRate = season.win_rate;
   const boundaryInventory = season.unresolved_inventory ?? [];
@@ -3183,7 +3225,7 @@ function SeasonRow({ season }: { season: PaperSeason }) {
       </span>)}</div>
     </details>}
   </div>;
-}
+});
 
 function seasonChartBoundaryClass(season: PaperSeason) {
   if (season.accounting_status === "incomplete_unknown") return "boundary-unknown";
@@ -4251,7 +4293,7 @@ function seasonComparisonKey(season: PaperSeason) {
     ? `${season.quote_currency}:bankroll:${season.starting_minor}:profile:${season.profile_fingerprint}:terminal:${season.terminal_policy_version ?? "legacy-v1"}`
     : `${season.quote_currency}:bankroll:${season.starting_minor}:legacy:terminal:${season.terminal_policy_version ?? "legacy-v1"}`;
 }
-function deriveSeasonComparisonGroups(seasons: PaperSeason[]): SeasonComparisonGroup[] {
+function deriveSeasonComparisonGroups(seasons: PaperSeason[]) {
   const groups = new Map<string, SeasonComparisonGroup>();
   for (const season of seasons) {
     const comparisonKey = seasonComparisonKey(season);
@@ -4302,6 +4344,10 @@ function deriveSeasonComparisonGroups(seasons: PaperSeason[]): SeasonComparisonG
       season_count: 1,
     });
   }
+  return groups;
+}
+
+function sortedComparisonGroups(groups: Map<string, SeasonComparisonGroup>) {
   return [...groups.values()].sort((left, right) => {
     const currencyOrder = left.quote_currency.localeCompare(right.quote_currency);
     if (currencyOrder !== 0) return currencyOrder;

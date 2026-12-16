@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { describe, expect, test } from "vitest";
 import { makeFighter, seedFor } from "./model";
 import { familyMark } from "./design";
@@ -91,10 +92,10 @@ describe("bounded motion and truthful results", () => {
         for (let i = 0; i <= 30; i++) {
           const result = sampleMotion({ attack, defence, pose, celebration, hand: left ? 1 : 0 }, { motion, duration, time: i / 30 * duration, left, paired: true, advantage: true, outcome: "promoted" });
           const numbers = [result.x, result.yaw, result.torsoYaw, result.torsoLean, result.torsoY, result.headPitch, result.headYaw, ...result.armX, ...result.armZ, ...result.forearmX];
-          expect(numbers.every(Number.isFinite)).toBe(true);
-          expect(Math.abs(result.x)).toBeLessThanOrEqual(.4);
-          expect(Math.max(...result.armX.map(Math.abs), ...result.forearmX.map(Math.abs), ...result.armZ.map(Math.abs))).toBeLessThan(Math.PI);
-          expect(result.crown && motion !== "recap").toBe(false);
+          assert.equal(numbers.every(Number.isFinite), true);
+          assert.ok(Math.abs(result.x) <= .4);
+          assert.ok(Math.max(...result.armX.map(Math.abs), ...result.forearmX.map(Math.abs), ...result.armZ.map(Math.abs)) < Math.PI);
+          assert.equal(result.crown && motion !== "recap", false);
         }
       }
     }

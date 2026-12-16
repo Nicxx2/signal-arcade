@@ -1,5 +1,11 @@
 import type { EquityPoint } from "./types";
 
+export function validEquityPoints(points: EquityPoint[]): EquityPoint[] {
+  return points.filter((point) => Number.isFinite(Date.parse(point.recorded_at))
+    && Number.isFinite(point.equity_lamports) && Number.isFinite(point.cash_lamports))
+    .slice().sort((a, b) => Date.parse(a.recorded_at) - Date.parse(b.recorded_at));
+}
+
 export function buildEquityJourney(points: EquityPoint[], maxPoints = 240): EquityPoint[] {
   if (!points.length) return [];
   const changes = [points[0]!];

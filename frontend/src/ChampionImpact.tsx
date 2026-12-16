@@ -22,6 +22,34 @@ const date = (value: string | null) => value && Number.isFinite(Date.parse(value
 const sameVersions = (left: Partial<Record<Skill, string>>, right: Partial<Record<Skill, string>>) =>
   Object.keys(left).length === Object.keys(right).length && Object.entries(left).every(([key, value]) => right[key as Skill] === value);
 
+const GROUPS: Record<string, string> = { earlier: "Earlier", recent: "Recent", pump_curve: "Pump", pump_swap: "PumpSwap", other: "Other or unknown venue" };
+const count = (x: unknown): x is number => typeof x === "number" && Number.isSafeInteger(x) && x >= 0;
+
+function PairDetails({ value }: { value: ChampionImpactComparison }) {
+  const { better_count: better, worse_count: worse, equal_count: equal, unknown_count: unknown, paired_fallback_count: fallback, exposure } = value;
+  if (!count(better) || !count(worse) || !count(equal) || !count(unknown)
+    || better + worse + equal !== value.usable_count || value.usable_count + unknown !== value.observed_count) return null;
+  return <details className="impact-entries">
+    <summary>Outcomes by decision, time and venue</summary>
+    <p>{better} better · {worse} worse · {equal} unchanged · {unknown} unknown. {count(fallback) && fallback <= value.usable_count && `${fallback} usable pairs fell back to Baseline for this skill.`}</p>
+    {(["supported_entry", "supported_veto"] as const).map(key => {
+      const item = value.action_outcomes?.[key];
+      if (!item || ![item.profit, item.loss, item.flat, item.unknown].every(count)
+        || item.profit + item.loss + item.flat + item.unknown !== value.actions?.[key]) return null;
+      return <p key={key}>{key === "supported_entry"
+        ? `Accepted entries · ${item.profit} profitable · ${item.loss} losing`
+        : `Vetoes · ${item.loss} losses avoided · ${item.profit} profitable entries rejected`} · {item.flat} flat · {item.unknown} unknown.</p>;
+    })}
+    {exposure && [exposure.added_lamports, exposure.reduced_lamports, exposure.higher_loss_count].every(count) &&
+      <p>Paired size trials added {(exposure.added_lamports / 1e9).toFixed(5)} SOL and removed {(exposure.reduced_lamports / 1e9).toFixed(5)} SOL of modeled entry cost across opportunities. Larger sizes deepened {exposure.higher_loss_count} losses.</p>}
+    {value.slices?.filter(group => Object.hasOwn(GROUPS, group.group) && count(group.observed_count) && count(group.usable_count) && group.usable_count <= group.observed_count)
+      .map(group => <p key={group.group}><strong>{GROUPS[group.group]}</strong> · {group.usable_count}/{group.observed_count} usable · {group.usable_count
+        ? `${percent(group.reference_mean)} reference · ${percent(group.supported_mean)} supported · ${points(group.mean_advantage)}`
+        : "Outcome unknown"}</p>)}
+    <p>Time halves and entry venues describe the same window. Groups overlap and small groups can be noisy. Missing outcomes can change the conclusion.</p>
+  </details>;
+}
+
 function validComparison(value: ChampionImpactComparison): boolean {
   return Object.hasOwn(STATES, value.state) && [value.observed_count, value.usable_count, value.pending_count, value.not_reached_count].every(x => Number.isInteger(x) && x >= 0)
     && value.usable_count <= value.observed_count && value.observed_count <= 60
@@ -84,6 +112,8 @@ export function ChampionImpact({ learning, seasonId, profile, serverTime }: Prop
         <div><dt>With support</dt><dd>{percent(comparison.supported_mean)}</dd></div>
         <div><dt>Mean difference</dt><dd>{points(comparison.mean_advantage)}</dd></div>
       </dl>
+      {finite(comparison.supported_mean) && comparison.supported_mean < 0 && finite(comparison.mean_advantage) && comparison.mean_advantage > 0 &&
+        <p className="impact-sample">Support reduced the modeled loss. The average return after costs was still negative.</p>}
       {hasRange && <div className={`impact-scale tone-${state}`} role="img" aria-label={`Approximate uncertainty range ${points(comparison.lower_bound)} to ${points(comparison.upper_bound)}`}>
         <div className="impact-track"><i className="impact-zero" /><span className="impact-range" style={{ left: `${position(comparison.lower_bound!)}%`, width: `${Math.max(0.6, position(comparison.upper_bound!) - position(comparison.lower_bound!))}%` }} /><b style={{ left: `${position(comparison.mean_advantage!)}%` }} /></div>
         <div className="impact-scale-labels"><span>Lower outcome</span><span>Equal</span><span>Higher outcome</span></div>
@@ -92,6 +122,7 @@ export function ChampionImpact({ learning, seasonId, profile, serverTime }: Prop
       {actions && <p className="impact-sample">Original opportunities: {actions.supported_entry} supported entries · {actions.supported_veto} supported vetoes · {actions.fallback} Baseline fallbacks · {actions.unavailable} unknown receipts.</p>}
       {actions && actions.supported_veto > 0 && actions.supported_entry === 0 && <p>No supported entries in this window. Avoiding trades can preserve cash; this alone does not demonstrate selective entry.</p>}
       {actions && comparison.cash_reference_mean === 0 && <p>Keeping cash on the same quoted opportunities returns 0%. This reference does not simulate a portfolio or qualify a skill.</p>}
+      <PairDetails value={comparison} />
       {entries && <details className="impact-entries"><summary>Recent actual entries · bounded fill sample</summary>
         <p>{entries.supported_entry} supported · {entries.fallback} Baseline fallbacks · {entries.unknown} unknown receipts. {entries.later_fallback} fallbacks linked to a later attempt.</p>
         {entries.outcomes.filter(item => ["fallback", "supported_entry"].includes(item.category) && ["SOL", "USDC"].includes(item.currency)
@@ -106,7 +137,7 @@ export function ChampionImpact({ learning, seasonId, profile, serverTime }: Prop
     </> : <div className="impact-empty"><strong>{message}</strong><p>{detail}</p></div>}
     <footer><span>Checkpoint comparison, not portfolio profit.</span><details className="impact-help"><summary aria-label="How Champion impact is measured"><CircleHelp size={18} /><span>How this works</span></summary>
       <div>
-        <p>Pairs use the same Baseline-approved opportunity and recorded, fee-inclusive outcomes. Entry and Manipulation compare taking the opportunity with preserving cash when vetoed. Sizing compares its bounded size with 1×. These individual comparisons use the 5-minute checkpoint.</p>
+        <p>Pairs use the same Baseline-approved opportunity and recorded, fee-inclusive outcomes. Returns use original costs and proceeds without the training cap. Missing amounts or route evidence stay unknown. Entry and Manipulation compare taking the opportunity with preserving cash when vetoed. Sizing compares its bounded size with 1×. These individual comparisons use the 5-minute checkpoint.</p>
         <p>Exit compares its frozen review time with the normal review, keeping the same size. Team applies the active skills together against a 1× Baseline reference at the normal review. Vetoes count once; later roles are not reached. Individual differences must not be added together.</p>
         <p>This describes saved checkpoint decisions, including modeled Exit timing. It does not replay adaptive position management, freed cash, later trades or a second portfolio. Both outcomes can lose money even when the difference is positive. See Results for actual paper-account performance.</p>
         <p>The view uses up to 60 recently resolved, independent opportunities from the retained Policy evidence, for this season, profile and exact active Champion versions since their latest activation. Missing pairs remain in coverage; pending outcomes are separate. Version, season or activation changes start a new comparison.</p>
