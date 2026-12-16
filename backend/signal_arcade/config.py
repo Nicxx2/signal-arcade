@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,6 +17,7 @@ class Settings(BaseSettings):
         env_prefix="SIGNAL_ARCADE_",
         extra="ignore",
         case_sensitive=False,
+        hide_input_in_errors=True,
     )
 
     bind: str = "127.0.0.1"
@@ -26,6 +28,7 @@ class Settings(BaseSettings):
     demo_mode: bool = False
     diagnostics_enabled: bool = True
     admin_password: str | None = None
+    diagnostics_token: SecretStr | None = Field(default=None, exclude=True, repr=False)
 
     solana_http: str = "https://api.mainnet-beta.solana.com"
     solana_ws: str = "wss://api.mainnet-beta.solana.com"
@@ -63,6 +66,16 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def protect_non_loopback_bind(self) -> Settings:
+        if self.diagnostics_token is not None:
+            token = self.diagnostics_token.get_secret_value()
+            if (
+                not self.admin_password
+                or token == self.admin_password
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", token)
+            ):
+                raise ValueError(
+                    "Diagnostic access requires admin authentication and a distinct random token"
+                )
         host = self.bind.strip("[]")
         try:
             is_loopback = ipaddress.ip_address(host).is_loopback

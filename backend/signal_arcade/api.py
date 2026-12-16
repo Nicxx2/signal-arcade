@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from starlette.background import BackgroundTask
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.middleware.gzip import GZipMiddleware
@@ -37,6 +37,7 @@ from .models import (
     RiskMode,
 )
 from .orchestrator import Orchestrator
+from .paper.economics import MODEL
 from .provider_settings import ProviderConfiguration, validate_endpoint
 from .providers.http import ProviderError
 from .redaction import redact_secrets
@@ -56,13 +57,45 @@ else:
 
 
 class BasicAuthMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app: Any, password: str | None, sessions: DashboardSessions) -> None:
+    def __init__(
+        self,
+        app: Any,
+        password: str | None,
+        sessions: DashboardSessions,
+        reader: SecretStr | None = None,
+    ) -> None:
         super().__init__(app)
         self.password = password
         self.sessions = sessions
+        self.reader = reader
 
     async def dispatch(self, request: RequestType, call_next: RequestResponseEndpoint) -> Response:
-        if not self.password or request.url.path == "/api/v1/health":
+        path = request.scope["path"]
+        credentials = request.headers.getlist("authorization")
+        if len(credentials) > 1:
+            return Response(status_code=401)
+        if credentials and credentials[0].startswith("Bearer "):
+            if (
+                not self.password
+                or not self.reader
+                or not secrets.compare_digest(
+                    credentials[0][7:].encode(), self.reader.get_secret_value().encode()
+                )
+            ):
+                return Response(status_code=401)
+            # Do not let a reader inherit the dashboard's WebSocket handshake.
+            if request.method != "GET" or path not in {
+                "/api/v1/health",
+                "/api/v1/diagnostics",
+                "/api/v1/diagnostics/export",
+                "/api/v1/snapshot",
+            }:
+                return Response(status_code=403)
+            response = await call_next(request)
+            response.headers["X-Signal-Access"] = "diagnostics"
+            response.headers["Cache-Control"] = "private, no-store"
+            return response
+        if not self.password or path == "/api/v1/health":
             return await call_next(request)
         if not _valid_basic_auth(request.headers.get("authorization"), self.password):
             return Response(
@@ -362,14 +395,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(GZipMiddleware, minimum_size=1_024, compresslevel=4)
     app.add_middleware(SameOriginMiddleware)
     app.add_middleware(
-        BasicAuthMiddleware, password=settings.admin_password, sessions=dashboard_sessions
+        BasicAuthMiddleware,
+        password=settings.admin_password,
+        sessions=dashboard_sessions,
+        reader=settings.diagnostics_token,
     )
 
     diagnostic_exports = asyncio.Semaphore(2)
 
     @app.get("/api/v1/diagnostics")
     async def diagnostics_status() -> dict[str, Any]:
-        return orchestrator.diagnostics.status()
+        return {
+            **orchestrator.diagnostics.status(),
+            "economic_model": MODEL,
+            "investigation": orchestrator.monitor.snapshot() if orchestrator.monitor else None,
+        }
 
     @app.get("/api/v1/diagnostics/export")
     async def diagnostics_export() -> StreamingResponse:
@@ -437,6 +477,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             "type": "metadata",
                             "schema": 1,
                             "exported_at": before,
+                            "event_origin": ["interval_end", "boot", "seq", "item"],
                             "status": status,
                             "histogram_upper_bounds_seconds": LAG_BOUNDS,
                             "histogram_last_bucket": ">30 seconds",
@@ -467,7 +508,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             break
                         for item in page:
                             yield (
-                                json.dumps({"type": label, **item["record"]}, allow_nan=False)
+                                json.dumps({**item["record"], "type": label}, allow_nan=False)
                                 + "\n"
                             )
                             rows += 1
@@ -485,7 +526,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         break
                     for item in page:
                         yield (
-                            json.dumps({"type": "event", **item["record"]}, allow_nan=False) + "\n"
+                            json.dumps(
+                                {**item["record"], "type": "event", "origin": item["cursor"]},
+                                allow_nan=False,
+                            )
+                            + "\n"
                         )
                         rows += 1
                     event_cursor = tuple(page[-1]["cursor"])
@@ -536,15 +581,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             background=BackgroundTask(release),
         )
 
+    # A cancelled request cannot stop a blocking SQLite call. Share only the
+    # unfinished probe and its original deadline. Never reuse a completed result.
+    probe: asyncio.Future[bool] | None = None
+    probe_deadline = 0.0
+
     @app.get("/api/v1/health")
     async def health() -> dict[str, Any]:
+        nonlocal probe, probe_deadline
+        loop = asyncio.get_running_loop()
+        if probe is None or probe.done():
+            probe_deadline = loop.time() + _DATABASE_HEALTH_TIMEOUT_SECONDS
+            probe = loop.run_in_executor(None, orchestrator.database.health_check)
         try:
-            async with asyncio.timeout(_DATABASE_HEALTH_TIMEOUT_SECONDS):
-                database_ok = await asyncio.to_thread(orchestrator.database.health_check)
+            async with asyncio.timeout_at(probe_deadline):
+                database_ok = await asyncio.shield(probe)
         except TimeoutError:
-            # A pathological filesystem/SQLite wait must never pin the server's event loop. The
-            # container remains reachable and reports the database unhealthy while the next probe
-            # gets an independent chance to recover.
             database_ok = False
         background_tasks = orchestrator.background_task_status()
         event_pipeline = orchestrator.event_pipeline_status()
@@ -567,10 +619,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/v1/snapshot")
-    async def snapshot() -> dict[str, Any]:
+    async def snapshot(request: RequestType, performance: bool = False) -> dict[str, Any]:
         # Snapshot assembly reads several tables. Keep those reads away from the HTTP event loop
         # while preserving a fill/portfolio boundary for an internally consistent P/L view.
-        return await orchestrator.snapshot_view()
+        view = await orchestrator.snapshot_view()
+        if request.headers.get("authorization", "").startswith("Bearer "):
+            # Do not include endpoint configuration or alter the cached dashboard snapshot.
+            public = {k: v for k, v in view.items() if k != "provider_settings"}
+            if performance:
+                # Results have their own as-of boundary. Keep this optional read off
+                # the regular dashboard path and out of the shared snapshot cache.
+                try:
+                    results = await orchestrator.seasons_view()
+                    public["performance"] = {
+                        "as_of": results["generated_at"],
+                        "current": results["performance"],
+                        "season_count": len(results["seasons"]),
+                        "recent_seasons": [
+                            {
+                                name: season.get(name)
+                                for name in (
+                                    "season_id",
+                                    "status",
+                                    "quote_currency",
+                                    "quote_decimals",
+                                    "starting_minor",
+                                    "ending_equity_minor",
+                                    "peak_equity_minor",
+                                    "ending_drawdown_fraction",
+                                    "net_pnl_minor",
+                                    "realized_pnl_minor",
+                                    "total_fees_minor",
+                                    "accounting_status",
+                                    "write_off_count",
+                                    "write_off_entry_minor",
+                                    "open_positions",
+                                    "comparison_key",
+                                    "effective_drawdown_bps",
+                                    "comparable",
+                                    "ended_at",
+                                )
+                            }
+                            for season in results["seasons"][-50:]
+                        ],
+                    }
+                except AdvisoryReadDeferred:
+                    public["performance"] = {"state": "deferred"}
+            return public
+        return view
 
     @app.get("/api/v1/learning/champion-journey")
     async def champion_journey(
@@ -950,11 +1046,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await reject(reason, 4401)
                 return
         await websocket.accept()
-        try:
-            async for message in orchestrator.bus.subscribe():
-                await websocket.send_json(message)
-        except WebSocketDisconnect:
-            return
+
+        async def forward() -> None:
+            async with aclosing(orchestrator.bus.subscribe()) as subscription:
+                try:
+                    async for message in subscription:
+                        await websocket.send_json(message)
+                except WebSocketDisconnect:
+                    return
+
+        async def disconnected() -> None:
+            # Notifications are outbound only. A quiet bus may never wake a sender.
+            while (await websocket.receive())["type"] != "websocket.disconnect":
+                pass
+
+        async with asyncio.TaskGroup() as group:
+            sending = group.create_task(forward())
+            receiving = group.create_task(disconnected())
+            _, pending = await asyncio.wait(
+                (sending, receiving), return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
 
     frontend = settings.frontend_dir or (Path.cwd() / "frontend" / "dist")
     if not frontend.exists():
