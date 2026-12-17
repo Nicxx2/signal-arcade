@@ -83,6 +83,7 @@ from .training_job import (
     freeze_training_inputs,
     observe_training_gc,
     thaw_training_inputs,
+    training_job_expired,
 )
 
 PRIMARY_HORIZON_SECONDS = 300
@@ -1480,7 +1481,7 @@ class LearningEngine:
             job.discard_reason = "authority_changed"
         elif job.runtime_context != runtime_context:
             job.discard_reason = "runtime_changed"
-        elif time.monotonic() - job.started_monotonic > 120:
+        elif training_job_expired(job, time.monotonic()):
             job.discard_reason = "age_limit"
         else:
             return False

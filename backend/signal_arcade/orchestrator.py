@@ -43,7 +43,7 @@ from .intelligence.reserve_refresh import (
     route_identity,
     validated_learning_state,
 )
-from .intelligence.training_job import TrainingJob, release_training_workspace
+from .intelligence.training_job import TrainingJob, release_training_workspace, training_job_expired
 from .investigation import Investigation
 from .models import (
     AiDecisionMode,
@@ -1713,7 +1713,7 @@ class Orchestrator:
             finished is not None
             and math.isfinite(finished)
             and math.isfinite(now)
-            and now - finished >= _LEARNING_IDLE_RECOVERY_SECONDS
+            and now >= finished + _LEARNING_IDLE_RECOVERY_SECONDS
             and not self.stop_event.is_set()
             and not self.event_queue.has_admitted_work
             and not self.event_queue.boundary_active
@@ -1761,7 +1761,7 @@ class Orchestrator:
                 error is not None
                 or self.stop_event.is_set()
                 or job.runtime_context != self._training_runtime_context()
-                or time.monotonic() - job.started_monotonic > 120
+                or training_job_expired(job, time.monotonic())
             )
             if terminal or self._learning_publication_can_run():
                 lock_started = time.monotonic()
