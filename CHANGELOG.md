@@ -4,7 +4,7 @@ Signal Arcade uses semantic versions. Within the paper-trading generation, featu
 `1.x.0` and compatible fixes or fine tuning use `1.x.x`. Live execution is outside V1's scope and
 would require a deliberate V2 release.
 
-## 1.11.0 - 2026-12-16
+## 1.11.0 - 2026-12-17
 
 Signal Arcade v1.11.0 updates Pump and PumpSwap pricing, retries failed learning
 saves and shows how Champion decisions compare with Baseline after costs.
@@ -30,6 +30,9 @@ It also adds read-only diagnostic access. All trading remains simulated.
   still lose an observation that never reached disk.
 - Eligible Policy skills can train while Discovery waits for evidence.
   Qualification requirements, risk limits and provider budgets stay in place.
+- After a processing delay, learning can resume at exactly five seconds of
+  verified quiet. A training job remains eligible through its original
+  120-second deadline if all other checks pass. Waiting cannot extend its life.
 - See why a Champion is inactive and when Baseline took over. Paired comparisons
   use original costs and proceeds, including exceptional winners. Missing evidence
   stays visible. A smaller loss than Baseline is still a loss.
@@ -40,6 +43,10 @@ It also adds read-only diagnostic access. All trading remains simulated.
 
 - An optional restricted reader lets you investigate recording gaps and overlapping
   diagnostic exports without administrator credentials.
+- Diagnostics report the age of the oldest pending training or proof report
+  to microsecond precision. This rounding affects the display only.
+- The installation guides include a shorter Compose example, a screenshot tour
+  and optional settings. Start a local demo with just an administrator password.
 - This release improves idle connection shutdown, database startup, dashboard
   reads, mobile charts and navigation. It also updates development dependencies.
 - **Before upgrading**, select **Prepare for upgrade** in Settings, wait for
