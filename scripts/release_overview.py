@@ -73,10 +73,13 @@ def omitted_defaults(root=Path(".")):
 def stack(version, root=Path(".")):
     numeric(version)
     yaml = (root / "compose.image.yaml").read_text()
+    demo_defaults = [
+        value for key, value in DEFAULT_LINE.findall(yaml) if key == "SIGNAL_ARCADE_DEMO_MODE"
+    ]
+    require(demo_defaults == ["false"], "Review the SIGNAL_ARCADE_DEMO_MODE mapping")
     for old, new in (
         ("nicxx2/signal-arcade:latest", f"nicxx2/signal-arcade:{version}"),
         ("HOST_IP:-0.0.0.0", "HOST_IP:-127.0.0.1"),
-        ("DEMO_MODE:-false", "DEMO_MODE:-true"),
     ):
         require(yaml.count(old) == 1, f"Review Compose default {old}")
         yaml = yaml.replace(old, new)
@@ -202,16 +205,21 @@ def check_compose(text, version):
         Path("compose.image.yaml").read_text(),
         SIGNAL_ARCADE_IMAGE=f"nicxx2/signal-arcade:{version}",
         SIGNAL_ARCADE_HOST_IP="127.0.0.1",
-        SIGNAL_ARCADE_DEMO_MODE="true",
+        SIGNAL_ARCADE_DEMO_MODE="false",
     )
     check_example(text, version)
-    actual = config(re.findall(FENCE, text, re.M | re.S)[0])
+    example = re.findall(FENCE, text, re.M | re.S)[0]
     # Account for exactly the reviewed omissions, leaving the full normalized
     # service definitions (including both sets of runtime protections) comparable.
     environment = expected["services"]["signal-arcade"]["environment"]
     for key, value in omitted_defaults().items():
         require(environment.pop(key, None) == value, f"Unexpected Compose default for {key}")
-    require(actual == expected, "Rendered Compose configuration changed")
+    require(config(example) == expected, "Rendered Compose configuration changed")
+    environment["SIGNAL_ARCADE_DEMO_MODE"] = "true"
+    require(
+        config(example, SIGNAL_ARCADE_DEMO_MODE="true") == expected,
+        "Demo override must change only the market source",
+    )
 
 
 def check_installation(version, pin):

@@ -25,6 +25,14 @@ An outcome pending a failed save can survive a restart only if it reached disk.
 Schema 16 stays in use. New receipt and proof formats still
 require a compatible reader. Treat a rollback as a restore even across this schema.
 
+**Keep the market source consistent.** Check **Settings → Market source** before
+upgrading. A saved selection takes precedence over the stack. Without one, replacing
+the YAML can change the feed in the current season. If you replace the stack file,
+set `SIGNAL_ARCADE_DEMO_MODE` explicitly to match your existing source before
+recreation (`false` for Solana mainnet or `true` for Synthetic demo). For a deliberate
+switch, use **Settings → Market source** separately. This archives the season,
+cancels unfilled orders and returns to bankroll setup.
+
 1. Record the current engine state, season, cash, positions, queued orders, settings,
    Champion versions and last diagnostic interval. Allow room for the backup, a
    restoration test and continued database growth.
@@ -46,7 +54,7 @@ require a compatible reader. Treat a rollback as a restore even across this sche
    retain the same data and model mounts and protected settings, then update the stack.
    Avoid removing volumes or creating a second writer. If the stack comes from Git,
    follow its managed update process.
-5. Check the running version and digest, database health, completed maintenance status,
+5. Check the market source, running version and digest, database health, maintenance status,
    previous run preference and recorded state. Reconcile receipts, cancellations and
    any new activity. Check diagnostic history across the restart and review current
    qualification. If checks fail, stop the stack, preserve the failed state and
