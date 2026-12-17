@@ -81,7 +81,9 @@ before use. Keep tag creation manual where required.
 The [README](../README.md#complete-compose-file) and [Docker Hub overview](../DOCKERHUB.md)
 share one compact installation example. Run `python -m scripts.release_overview --compose`
 to check both documents and the proposed release overview against the
-[image stack](../compose.image.yaml). It pins the published image, loopback and demo mode.
+[image stack](../compose.image.yaml). The example pins the published image, binds to
+loopback and uses Solana mainnet observations with simulated orders. The check also
+verifies that setting `SIGNAL_ARCADE_DEMO_MODE=true` changes only the market source.
 Only explicitly reviewed mappings can fall back to built-in application defaults.
 The backend tests compare those defaults with the actual Settings class in a clean
 environment. Run `python -m pytest tests/test_release_automation.py tests/test_version.py`

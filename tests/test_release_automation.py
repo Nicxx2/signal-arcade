@@ -420,7 +420,8 @@ def test_compact_installations_use_only_equivalent_application_defaults(monkeypa
         assert re.findall(overview.FENCE, document, re.M | re.S) == [compact]
     assert compact.count(":?") == 1
     assert "SIGNAL_ARCADE_ADMIN_PASSWORD:?" in compact
-    assert "SIGNAL_ARCADE_DEMO_MODE:-true" in compact
+    assert settings.demo_mode is False
+    assert "SIGNAL_ARCADE_DEMO_MODE: ${SIGNAL_ARCADE_DEMO_MODE:-false}" in compact
     assert "HOST_IP:-127.0.0.1" in compact
     assert "OLLAMA_URL:-http://ollama:11434" in compact
     assert "OLLAMA_ACCELERATOR:-cpu" in compact
@@ -458,7 +459,7 @@ def test_compact_examples_reject_drift(tmp_path, filename):
         ("ADMIN_PASSWORD:?", "ADMIN_PASSWORD:-"),
         ("- ALL", "- NET_ADMIN"),
         ("signal-arcade-data}:/data", "other}:/data"),
-        ("DEMO_MODE:-true", "DEMO_MODE:-false"),
+        ("DEMO_MODE:-false", "DEMO_MODE:-true"),
         ("unless-stopped", "no"),
         ("ollama", "different-service"),
         ("max-size:", "wrong-size:"),
@@ -470,6 +471,20 @@ def test_compact_examples_reject_drift(tmp_path, filename):
         path.write_text(altered)
         with pytest.raises(ValueError):
             overview.prepare(tmp_path)
+
+
+def test_compact_stack_requires_mainnet_default_and_demo_override(tmp_path):
+    source = Path("compose.image.yaml").read_text()
+    line = next(line for line in source.splitlines() if "SIGNAL_ARCADE_DEMO_MODE:" in line)
+    for replacement in (
+        "",
+        line + "\n" + line,
+        line.replace("false", "true"),
+        line.replace("${SIGNAL_ARCADE_DEMO_MODE:-false}", "false"),
+    ):
+        (tmp_path / "compose.image.yaml").write_text(source.replace(line, replacement))
+        with pytest.raises(ValueError, match="SIGNAL_ARCADE_DEMO_MODE"):
+            overview.stack(VERSION, tmp_path)
 
 
 def test_compact_omissions_reject_changed_mappings(tmp_path):

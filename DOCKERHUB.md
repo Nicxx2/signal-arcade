@@ -20,7 +20,9 @@ It also adds read-only diagnostic access. All trading remains simulated.
 
 ## Quick start
 
-Use **Docker Engine with Compose v2** or a **Portainer Docker Standalone** stack on Linux AMD64 or ARM64. Allow space for persistent data, backups and optional models. The example uses synthetic data and a loopback-only dashboard. Start without an RPC key or an AI model.
+Use **Docker Engine with Compose v2** or a **Portainer Docker Standalone** stack on Linux AMD64 or ARM64. Allow space for persistent data, backups and optional models. New installations use public Solana mainnet data and a loopback-only dashboard. **All trades are simulated.** No RPC key, wallet or AI model is needed.
+
+Want synthetic data instead? Set `SIGNAL_ARCADE_DEMO_MODE=true` in `.env` or set the variable to `true` in Portainer before the first start.
 
 **Only `SIGNAL_ARCADE_ADMIN_PASSWORD` is required.** Use a long, unique password. Keep it private and out of the YAML. If you're updating an existing installation, see [Update and recover](#update-and-recover) first.
 
@@ -50,7 +52,7 @@ services:
     init: true
     environment:
       SIGNAL_ARCADE_ADMIN_PASSWORD: ${SIGNAL_ARCADE_ADMIN_PASSWORD:?Set a long admin password in the stack environment}
-      SIGNAL_ARCADE_DEMO_MODE: ${SIGNAL_ARCADE_DEMO_MODE:-true}
+      SIGNAL_ARCADE_DEMO_MODE: ${SIGNAL_ARCADE_DEMO_MODE:-false}
       SIGNAL_ARCADE_OLLAMA_URL: ${SIGNAL_ARCADE_OLLAMA_URL:-http://ollama:11434}
       SIGNAL_ARCADE_OLLAMA_ACCELERATOR: ${SIGNAL_ARCADE_OLLAMA_ACCELERATOR:-cpu}
     extra_hosts:
@@ -117,7 +119,7 @@ volumes:
 
 On the Docker host, open [localhost:8765](http://localhost:8765). Use any username and your configured password. On a phone, `localhost` points to the phone. For remote access, use a private HTTPS endpoint that can reach the loopback binding and forward WebSockets. Keep the dashboard and AI service off the public internet.
 
-In **Arena**, select a virtual bankroll and risk profile, choose **Create paper bankroll**, then **Start**. Review **Decisions** even when the lab makes no trades. Market observations and execution permission are separate.
+Check **Settings → Market source** before creating a bankroll. In **Arena**, select a virtual bankroll and risk profile, choose **Create paper bankroll**, then **Start**. Review **Decisions** even when the lab makes no trades. Market observations and execution permission are separate.
 
 ## A tour of the lab
 
@@ -147,7 +149,7 @@ In **Arena**, select a virtual bankroll and risk profile, choose **Create paper 
 
 - Keep `signal-arcade-data` mounted at `/data` for the account, receipts, learning and diagnostic history. Monitor free space. Retained evidence can grow.
 - Ollama uses `signal-arcade-models` at `/root/.ollama`. Its port stays internal. Models are optional and downloaded separately in **Settings → Local AI models**.
-- **Settings → Market source** can switch to public Solana observations. Trading stays simulated. Demo outcomes cannot qualify live-paper models. [Provider and configuration guide](https://github.com/Nicxx2/signal-arcade/blob/v1.11.0/README.md)
+- A source saved in **Settings → Market source** takes precedence over the stack default. Switching there archives the current paper season, cancels unfilled orders and stops the engine. Demo outcomes cannot qualify live-paper models. [Provider and configuration guide](https://github.com/Nicxx2/signal-arcade#providers-and-local-ai)
 - Keep diagnostic exports private. A separate restricted reader requires a compatible build and explicit configuration. The example leaves it disabled.
 
 ![Diagnostics history showing the synthetic recording status and retained intervals](https://raw.githubusercontent.com/Nicxx2/signal-arcade/main/docs/screenshots/demo-v1.11.0/diagnostics.png)
@@ -158,9 +160,11 @@ In **Arena**, select a virtual bankroll and risk profile, choose **Create paper 
 
 ## Update and recover
 
+**Keep the same feed.** Check **Settings → Market source** before and after the update. The engine can resume automatically. Update the image in your existing stack. If replacing the YAML, set `SIGNAL_ARCADE_DEMO_MODE` explicitly before recreating the service to keep your current source (`false` for Solana mainnet or `true` for Synthetic demo).
+
 1. Record your image tag and digest, configuration, season and balances. In **Settings → Maintenance & updates**, prepare for upgrade and wait for **Ready**. Preparation cancels unfilled orders.
 2. Stop the stack. Back up both complete volumes, including database side files, and the private configuration. Verify a separate restored copy before proceeding.
 3. Select a verified **numbered** image with `SIGNAL_ARCADE_IMAGE`. Pull and recreate in the same Compose project or update the existing Portainer stack. Keep both mounts. Check health, balances, positions, receipts and learning before resuming.
 4. To roll back, stop the new build and restore the matching earlier image, configuration and pre-upgrade volumes together. Never delete volumes during an update.
 
-[Full installation and recovery guidance](https://github.com/Nicxx2/signal-arcade/blob/v1.11.0/README.md) · [Project on GitHub](https://github.com/Nicxx2/signal-arcade)
+[Full installation and recovery guidance](https://github.com/Nicxx2/signal-arcade#quick-start) · [Project on GitHub](https://github.com/Nicxx2/signal-arcade)

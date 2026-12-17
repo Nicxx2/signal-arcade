@@ -23,11 +23,13 @@
 
 This guide installs the published **v1.11.0** image. Use Docker Engine with Compose v2 or Portainer on Docker Standalone, on Linux AMD64 or ARM64. Allow space for persistent data, backups and any models you choose to download.
 
-**Set just one variable, `SIGNAL_ARCADE_ADMIN_PASSWORD`.** This stack starts on synthetic data, listens on the Docker host's loopback interface and includes an optional Ollama service. No RPC key, model download or wallet is needed.
+**Set just one variable, `SIGNAL_ARCADE_ADMIN_PASSWORD`.** New installations use public Solana mainnet data. **All trades are simulated.** The dashboard listens on the Docker host's loopback interface. Ollama is optional. No RPC key, model download or wallet is needed.
+
+Want synthetic data instead? Set `SIGNAL_ARCADE_DEMO_MODE=true` in `.env` or set the variable to `true` in Portainer before the first start.
 
 The password reference in the YAML must stay as written. [Optional settings and examples](#optional-settings) can wait until after your first run.
 
-**Already running Signal Arcade?** [Back up the stopped volumes](#updates-and-recovery) before upgrading. Keep the original stack and storage names.
+**Already running Signal Arcade?** [Back up the stopped volumes](#updates-and-recovery) and update the image in your existing stack. Keep the same market source and storage names. Copying a new example over an older stack can change the feed mid-season.
 
 ### Docker Compose
 
@@ -69,7 +71,7 @@ services:
     init: true
     environment:
       SIGNAL_ARCADE_ADMIN_PASSWORD: ${SIGNAL_ARCADE_ADMIN_PASSWORD:?Set a long admin password in the stack environment}
-      SIGNAL_ARCADE_DEMO_MODE: ${SIGNAL_ARCADE_DEMO_MODE:-true}
+      SIGNAL_ARCADE_DEMO_MODE: ${SIGNAL_ARCADE_DEMO_MODE:-false}
       SIGNAL_ARCADE_OLLAMA_URL: ${SIGNAL_ARCADE_OLLAMA_URL:-http://ollama:11434}
       SIGNAL_ARCADE_OLLAMA_ACCELERATOR: ${SIGNAL_ARCADE_OLLAMA_ACCELERATOR:-cpu}
     extra_hosts:
@@ -138,7 +140,7 @@ volumes:
 
 Open [localhost:8765](http://localhost:8765) **on the Docker host**. Enter any username and your configured password. On a phone, `localhost` points to the phone. For a remote server, use a private HTTPS endpoint that reaches the host's loopback port and supports WebSockets. Avoid exposing port 8765 publicly.
 
-In **Arena**, choose SOL, a virtual balance and a risk profile. Select **Create paper bankroll**, then **Start**. The first run may take a little time to populate. Open **Decisions** even if there are no fills.
+Check **Settings → Market source** before creating a bankroll. In **Arena**, choose SOL or USDC, a virtual balance and a risk profile. Select **Create paper bankroll**, then **Start**. The first run may take a little time to populate. Open **Decisions** even if there are no fills.
 
 <details>
 <summary>First-run screen and connection checks</summary>
@@ -332,10 +334,10 @@ image: nicxx2/signal-arcade:1.11.0
 
 - `SIGNAL_ARCADE_HOST_PORT` defaults to `8765`. For a port conflict, set `SIGNAL_ARCADE_HOST_PORT=8876` and open `http://localhost:8876`.
 - `SIGNAL_ARCADE_HOST_IP` defaults to `127.0.0.1` here. Keep this binding for local access. On another device use a private HTTPS endpoint with WebSocket support.
-- `SIGNAL_ARCADE_DEMO_MODE` defaults to `true` here. Use **Settings → Market source** to change an existing installation. Both modes are paper only.
+- `SIGNAL_ARCADE_DEMO_MODE` defaults to `false` for Solana mainnet data. Set it to `true` for synthetic data. A source saved in **Settings → Market source** takes precedence. Switching there archives the current paper season, cancels unfilled orders and stops the engine.
 - `SIGNAL_ARCADE_DATA_SOURCE` and `SIGNAL_ARCADE_MODEL_SOURCE` point to the named volumes `signal-arcade-data` and `signal-arcade-models`. Changing a mount can make existing state appear missing. Preserve both on upgrade.
 
-The full [image template](compose.image.yaml) maps the additional controls described below. It defaults to `latest`, all host interfaces and mainnet observations. To reproduce this quick start with that file, explicitly set the numbered image above, `SIGNAL_ARCADE_HOST_IP=127.0.0.1` and `SIGNAL_ARCADE_DEMO_MODE=true` alongside the password.
+The full [image template](compose.image.yaml) maps the additional controls described below. It defaults to `latest`, all host interfaces and mainnet observations. To reproduce this quick start with that file, set the numbered image above and `SIGNAL_ARCADE_HOST_IP=127.0.0.1` alongside the password.
 
 </details>
 
@@ -410,6 +412,8 @@ The event queue and batching settings bound processing work. Learning reserve re
 
 ## Updates and recovery
 
+**Keep the same feed.** Check **Settings → Market source** before upgrading. The engine can resume automatically. If replacing the YAML, explicitly set `SIGNAL_ARCADE_DEMO_MODE` to match your current source (`false` for Solana mainnet or `true` for Synthetic demo) before recreating the service. Check the source again after restart.
+
 **Prepare first.** In **Settings → Maintenance & updates**, choose **Prepare for upgrade** and wait for **Ready**. Preparation cancels unfilled orders. Stop the stack, then back up both complete volumes and the private configuration. Verify a separate restored copy before changing versions. Never discard volumes during an update.
 
 <details>
@@ -441,8 +445,8 @@ Use a separate folder and fresh storage. The repository's `compose.yaml` builds 
 git clone https://github.com/Nicxx2/signal-arcade.git
 cd signal-arcade
 cp .env.example .env
-# Set a unique admin password, SIGNAL_ARCADE_HOST_IP=127.0.0.1
-# and SIGNAL_ARCADE_DEMO_MODE=true before starting.
+# Set a unique admin password and SIGNAL_ARCADE_HOST_IP=127.0.0.1.
+# For synthetic data, also set SIGNAL_ARCADE_DEMO_MODE=true.
 docker compose up --build -d
 ```
 
