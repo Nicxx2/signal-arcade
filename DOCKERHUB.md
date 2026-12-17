@@ -6,11 +6,13 @@
 
 **Paper only.** No wallet, signing or real orders. Never enter a seed phrase. Coverage depends on available data. Simulated returns cannot predict profitability.
 
-## Published release · v1.10.12
+## Published release · v1.11.0
 
-This release improves dashboard reconnection, recovery from silent Solana subscriptions and the recording of learning events under pressure.
+Signal Arcade v1.11.0 updates Pump and PumpSwap pricing, retries failed learning
+saves and shows how Champion decisions compare with Baseline after costs.
+It also adds read-only diagnostic access. All trading remains simulated.
 
-[Release notes](https://github.com/Nicxx2/signal-arcade/releases/tag/v1.10.12) · [Documentation](https://github.com/Nicxx2/signal-arcade/tree/v1.10.12/docs)
+[Release notes](https://github.com/Nicxx2/signal-arcade/releases/tag/v1.11.0) · [Documentation](https://github.com/Nicxx2/signal-arcade/tree/v1.11.0/docs)
 
 ![Arena showing synthetic equity and a warning that one holding lacks a current exit quote](https://raw.githubusercontent.com/Nicxx2/signal-arcade/main/docs/screenshots/demo-v1.11.0/arena.png)
 
@@ -41,7 +43,7 @@ Use **Docker Engine with Compose v2** or a **Portainer Docker Standalone** stack
 ```yaml
 services:
   signal-arcade:
-    image: ${SIGNAL_ARCADE_IMAGE:-nicxx2/signal-arcade:1.10.12}
+    image: ${SIGNAL_ARCADE_IMAGE:-nicxx2/signal-arcade:1.11.0}
     pull_policy: always
     restart: unless-stopped
     stop_grace_period: 45s
@@ -145,7 +147,7 @@ In **Arena**, select a virtual bankroll and risk profile, choose **Create paper 
 
 - Keep `signal-arcade-data` mounted at `/data` for the account, receipts, learning and diagnostic history. Monitor free space. Retained evidence can grow.
 - Ollama uses `signal-arcade-models` at `/root/.ollama`. Its port stays internal. Models are optional and downloaded separately in **Settings → Local AI models**.
-- **Settings → Market source** can switch to public Solana observations. Trading stays simulated. Demo outcomes cannot qualify live-paper models. [Provider and configuration guide](https://github.com/Nicxx2/signal-arcade/blob/v1.10.12/README.md)
+- **Settings → Market source** can switch to public Solana observations. Trading stays simulated. Demo outcomes cannot qualify live-paper models. [Provider and configuration guide](https://github.com/Nicxx2/signal-arcade/blob/v1.11.0/README.md)
 - Keep diagnostic exports private. A separate restricted reader requires a compatible build and explicit configuration. The example leaves it disabled.
 
 ![Diagnostics history showing the synthetic recording status and retained intervals](https://raw.githubusercontent.com/Nicxx2/signal-arcade/main/docs/screenshots/demo-v1.11.0/diagnostics.png)
@@ -161,4 +163,4 @@ In **Arena**, select a virtual bankroll and risk profile, choose **Create paper 
 3. Select a verified **numbered** image with `SIGNAL_ARCADE_IMAGE`. Pull and recreate in the same Compose project or update the existing Portainer stack. Keep both mounts. Check health, balances, positions, receipts and learning before resuming.
 4. To roll back, stop the new build and restore the matching earlier image, configuration and pre-upgrade volumes together. Never delete volumes during an update.
 
-[Full installation and recovery guidance](https://github.com/Nicxx2/signal-arcade/blob/v1.10.12/README.md) · [Project on GitHub](https://github.com/Nicxx2/signal-arcade)
+[Full installation and recovery guidance](https://github.com/Nicxx2/signal-arcade/blob/v1.11.0/README.md) · [Project on GitHub](https://github.com/Nicxx2/signal-arcade)
