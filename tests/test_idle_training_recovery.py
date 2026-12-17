@@ -3,12 +3,63 @@
 # ruff: noqa: F811 -- shared fixtures
 
 import asyncio
+import math
 
 import pytest
 from signal_arcade.models import EventKind, MarketEvent
 from test_probe_retention import engine  # noqa: F401
 from test_publication_diagnostics import clock  # noqa: F401
 from test_publication_pressure import queued_job
+
+
+@pytest.mark.parametrize("clock", [3.002, 0.121], indirect=True)
+def test_fractional_idle_boundary(engine, clock):
+    engine.last_processing_lag_seconds = 2
+    engine._last_market_batch_completed_monotonic = clock[0]
+    deadline = clock[0] + 5
+    for now, expected in (
+        (math.nextafter(deadline, -math.inf), False),
+        (deadline, True),
+        (math.nextafter(deadline, math.inf), True),
+    ):
+        clock[0] = now
+        assert engine._learning_training_can_run() is expected
+        assert engine._learning_publication_can_run() is expected
+        assert not engine._shadow_ai_can_run()
+
+
+@pytest.mark.parametrize("clock", [150.004, 1.064], indirect=True)
+@pytest.mark.parametrize("direction,eligible", [(-math.inf, True), (None, True), (math.inf, False)])
+def test_fractional_job_deadline_after_collection(engine, clock, monkeypatch, direction, eligible):
+    job = queued_job(engine)
+    job.started_monotonic = clock[0]
+    deadline = clock[0] + 120
+
+    def collect(_job):
+        clock[0] = deadline if direction is None else math.nextafter(deadline, direction)
+
+    monkeypatch.setattr(engine, "_collect_before_publication", collect)
+    # Use the real worker finish path with an empty output. A valid no-fit job
+    # must finish normally, while an expired job is discarded and requeued.
+    assert asyncio.run(engine._publish_training_job(engine.learning, job, None)) is eligible
+    assert engine.learning._training_discarded == int(not eligible)
+    if not eligible:
+        assert job.discard_reason == "age_limit"
+        assert engine.learning.has_pending_training()
+
+
+def test_just_expired_job_does_not_wait_for_idle(engine, clock, monkeypatch):
+    engine.last_processing_lag_seconds = 2
+    job = queued_job(engine)
+    job.started_monotonic = 1.064
+    clock[0] = math.nextafter(job.started_monotonic + 120, math.inf)
+
+    async def unexpected_wait(_seconds):
+        pytest.fail("expired jobs must release their workspace without waiting for idle")
+
+    monkeypatch.setattr(engine, "_wait_for_stop", unexpected_wait)
+    assert not asyncio.run(engine._publish_training_job(engine.learning, job, None))
+    assert job.discard_reason == "age_limit"
 
 
 @pytest.mark.parametrize(

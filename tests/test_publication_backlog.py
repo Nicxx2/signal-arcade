@@ -1,6 +1,7 @@
 """Short publication bursts are retained without increasing writer cadence or authority."""
 
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,35 @@ def reports(at=1, proofs=5):
 def collect(recorder):
     recorder.collect(pipeline=interval()["pipeline"], context={}, gauges={}, skills=[])
     return json.loads(recorder.queue[-1])
+
+
+def test_publication_age_is_reported_at_interval_precision(tmp_path, monkeypatch):
+    import signal_arcade.diagnostics as diagnostics
+
+    origin = 155.001
+    clock = [origin]
+    monkeypatch.setattr(
+        diagnostics, "time", SimpleNamespace(time=diagnostics.time.time, monotonic=lambda: clock[0])
+    )
+    recorder = DiagnosticsRecorder(tmp_path)
+
+    def age():
+        return recorder.status()["publication_backlog"]["oldest_age_seconds"]
+
+    assert age() == 0
+    recorder.publication(reports())
+    boundary = origin + 101
+    for now, expected in (
+        (math.nextafter(origin, -math.inf), 0),
+        (origin + 0.123456, 0.123456),
+        (boundary - 0.000001, 100.999999),
+        (math.nextafter(boundary, -math.inf), 101),
+        (boundary, 101),
+        (math.nextafter(boundary, math.inf), 101),
+        (boundary + 0.000001, 101.000001),
+    ):
+        clock[0] = now
+        assert age() == expected
 
 
 def test_observed_long_interval_retains_both_publications_and_optional_detail(

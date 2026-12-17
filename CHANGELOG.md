@@ -4,46 +4,59 @@ Signal Arcade uses semantic versions. Within the paper-trading generation, featu
 `1.x.0` and compatible fixes or fine tuning use `1.x.x`. Live execution is outside V1's scope and
 would require a deliberate V2 release.
 
-## 1.11.0 - Unreleased
+## 1.11.0 - 2026-12-17
 
-This paper-only release updates Pump and PumpSwap pricing, retries failed learning
-writes and shows how Champion decisions compare with Baseline after costs.
-It adds an optional restricted reader for diagnostic investigations.
+Signal Arcade v1.11.0 updates Pump and PumpSwap pricing, retries failed learning
+saves and shows how Champion decisions compare with Baseline after costs.
+It also adds read-only diagnostic access. All trading remains simulated.
 
 ### Markets and paper execution
 
-- Recognise the reviewed 17-byte Pump Global extension alongside older account
-  layouts. Decode updated Pump and PumpSwap events and validate reserves together.
-- Price native SOL curves and wrapped SOL pools with venue-specific integer rounding.
-  Separate signed virtual reserves from spendable liquidity and account for accrued
-  fees, retained LP fees, creator rates and creation-slot restrictions.
-- Show trading fees separately from network and priority charges. A supported
-  two-leg migration buy incurs one simulated network and priority charge. Incomplete
-  evidence can prevent a quote or fill, including at migration. Keep PumpSwap
-  side restrictions through ordinary trades and check funding to the lamport.
+- Signal Arcade recognises the 17-byte Pump Global extension, retains support for
+  older layouts and decodes updated Pump and PumpSwap events.
+- Quotes use the rounding rules for each venue and distinguish signed virtual
+  reserves from spendable liquidity. They account for accrued fees, retained
+  liquidity provider fees, creator rates and creation-slot restrictions.
+- Funding checks match order sizing to the lamport. Ordinary trades no longer
+  clear verified PumpSwap buying or selling restrictions. Incomplete evidence
+  can prevent a quote or fill, including during migration.
+- Results separate trading fees from network and priority charges. A supported
+  two-leg migration buy incurs one set of simulated network and priority fees.
 
 ### Learning and results
 
-- Check expiring observations sooner within their original windows. Eligible Policy
-  skills can train while Discovery waits for evidence. Qualification, risk limits
-  and provider budgets stay in place.
-- See why a Champion is inactive, when Baseline took over and how paired decisions
-  compare after costs. Results separate actual paper gains and losses from relative
-  improvement and show how unavailable inventory marks can affect drawdown.
-  Comparisons use original costs and proceeds, including exceptional winners.
-  Missing evidence stays visible. Check receipt replay separately from cash totals.
+- Learning checks expiring observations sooner within their original windows.
+  Failed saves can retry before outcomes count towards training. A crash can
+  still lose an observation that never reached disk.
+- Eligible Policy skills can train while Discovery waits for evidence.
+  Qualification requirements, risk limits and provider budgets stay in place.
+- After a processing delay, learning can resume at exactly five seconds of
+  verified quiet. A training job remains eligible through its original
+  120-second deadline if all other checks pass. Waiting cannot extend its life.
+- See why a Champion is inactive and when Baseline took over. Paired comparisons
+  use original costs and proceeds, including exceptional winners. Missing evidence
+  stays visible. A smaller loss than Baseline is still a loss.
+- Results show how unavailable inventory values can affect drawdown. A matching
+  cash balance alone cannot verify each fee component. Use receipt replay for that.
 
 ### Operation and upgrades
 
-- Investigate recording gaps and overlapping history with an optional read-only
-  credential. Improve idle connection shutdown, database startup and dashboard
-  reads. Refine mobile charts and navigation and update development dependencies.
-- **Before upgrading**, prepare for maintenance, wait for Ready, stop the stack and
-  verify a full backup. Preparation cancels unfilled orders. An eligible order
-  restored outside maintenance needs fresh evidence and uses execution-time rules.
-- Keep existing settings, seasons, positions and learning history. Older receipts
-  replay under their original rules. Champions may need fresh proof and
-  requalification. Roll back only with the previous image and its matching backup.
+- An optional restricted reader lets you investigate recording gaps and overlapping
+  diagnostic exports without administrator credentials.
+- Diagnostics report the age of the oldest pending training or proof report
+  to microsecond precision. This rounding affects the display only.
+- The installation guides include a shorter Compose example, a screenshot tour
+  and optional settings. Start a local demo with just an administrator password.
+- This release improves idle connection shutdown, database startup, dashboard
+  reads, mobile charts and navigation. It also updates development dependencies.
+- **Before upgrading**, select **Prepare for upgrade** in Settings, wait for
+  **Ready**, stop the stack and verify a backup of both volumes and your configuration.
+  Preparation cancels unfilled orders. An eligible order restored outside
+  maintenance needs fresh evidence and uses the rules in effect at execution.
+- Existing settings, seasons, positions and learning history carry forward.
+  Older receipts replay under their original rules. Champions may need fresh
+  evidence and requalification. Roll back only with the previous image and its
+  matching pre-upgrade backup.
 
 Market support is limited to verified routes. Bursts can still delay processing,
 and retained evidence needs disk space. Local tests cannot establish live coverage

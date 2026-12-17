@@ -15,7 +15,7 @@ is interrupted, preserve the interrupted volume before retrying with the same bu
 If validation fails, stop and investigate. For rollback, restore the previous image
 and its matching pre-upgrade data together. Keep the newer data separate.
 
-## From v1.10.12 to the v1.11.0 candidate
+## From v1.10.12 to v1.11.0
 
 Test a copy first. Use the published image from the [installation guide](../README.md)
 until the new numeric image and its multi-platform digest have been verified.
@@ -38,8 +38,10 @@ require a compatible reader. Treat a rollback as a restore even across this sche
    Verify checksums and test an isolated restore. A bind mount must be writable by
    the image's non-root user. Never grant broad write access to solve a mount error.
 4. **Compose** — use the same project, folder, files and overrides. Change only the
-   published image pin, validate with `docker compose -f compose.image.yaml config --quiet`
-   (include any overrides), then pull and start as in the [quick start](../README.md).
+   published image pin. For the [quick start](../README.md#quick-start) saved as
+   `compose.yaml`, run `docker compose config --quiet`, `docker compose pull` and
+   `docker compose up -d`. If you installed with `-f compose.image.yaml` or other
+   file options, keep those options after `docker compose` in all three commands.
    **Portainer** — edit the existing stack's image variable or pinned service image,
    retain the same data and model mounts and protected settings, then update the stack.
    Avoid removing volumes or creating a second writer. If the stack comes from Git,

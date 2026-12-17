@@ -116,6 +116,11 @@ class TrainingJob:
     discard_reason: str = "unknown"
 
 
+def training_job_expired(job: TrainingJob, now: float) -> bool:
+    """The original deadline is inclusive, even for fractional monotonic origins."""
+    return now > job.started_monotonic + 120.0
+
+
 def release_training_workspace(job: TrainingJob) -> None:
     """Drop only private ownership on the joined worker, after publication/reporting.
 

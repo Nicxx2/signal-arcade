@@ -10,7 +10,7 @@ The workflow adds the reviewed source commit and verified image index at publica
 ## Local checks
 
 Start with a clean copy including the lockfile, fixtures and scripts. Follow the
-[installation and verification steps](../README.md#-verification). Run the frontend
+[installation and verification steps](../README.md#build-and-contribute). Run the frontend
 suite again with `--maxWorkers=1`. Include the full dependency audit, version tests,
 workflow checks and [release failure tests](RELEASE_AUTOMATION.md). Check the
 candidate version in the package, health response, dashboard and image label.

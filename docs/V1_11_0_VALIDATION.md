@@ -1,9 +1,9 @@
-# Signal Arcade v1.11.0 candidate validation
+# Signal Arcade v1.11.0 release validation
 
-This feature release is **Unreleased**. The first candidate used the working version
-v1.10.13. Retain the [earlier validation](V1_10_13_VALIDATION.md) and
-[consolidated checklist](V1_10_13_PLAN.md) as the baseline for these additional checks.
-The [changelog](../CHANGELOG.md) supplies the draft release text.
+The first candidate used the working version v1.10.13. The
+[earlier validation](V1_10_13_VALIDATION.md) and [consolidated checklist](V1_10_13_PLAN.md)
+provide the baseline for these additional checks. The [changelog](../CHANGELOG.md)
+supplies the GitHub Release notes.
 
 ## Corrective checks
 
@@ -25,6 +25,33 @@ The [changelog](../CHANGELOG.md) supplies the draft release text.
 - Validate both complete stacks with `python -m scripts.release_overview --compose`.
   Rehearse missing, conflicting and partial publications offline. Keep the published
   image in all installation instructions until a separately reviewed documentation update.
+
+## Timing boundaries
+
+Use a controlled monotonic clock and `math.nextafter` to check the readings
+immediately before, at and after each deadline. After lag, a drained queue
+can admit learning at five seconds of quiet. Check origins 3.002 and 0.121.
+Training jobs expire strictly after 120 seconds from their original start.
+Check origins 150.004 and 1.064, including time spent waiting for the lock,
+collecting diagnostics and handing off to the worker. Keep all other guards.
+Only the displayed publication backlog age is rounded to six decimal places.
+
+### Maintenance observations
+
+Controlled clocks also showed that subtracting fractional readings can
+defer the following actions at exact equality. These paths are unchanged.
+
+| Action | Interval | Example clock origin in seconds |
+| --- | ---: | ---: |
+| Yield between events in a batch | 25 ms | 0.018 |
+| Release the storage maintenance deferral during reserve work | 8 s | 0.001 |
+| Report a storage history pass | 60 s | 4.002 |
+| Refresh the dashboard snapshot normally or under pressure | 5 s or 12 s | 3.002 or 4.004 |
+
+In the two-event test, both events completed and the waiting callback ran
+after the second event. These probes establish ordering at a constructed
+boundary. Measure actual wait times, missed work and recovery under load
+before deciding whether any of these paths needs a change.
 
 ## Operating limits
 

@@ -26,6 +26,50 @@ def check_limits(short, overview):
         )
 
 
+# Only these application mappings may be left to Settings. The backend suite
+# checks their values against the real defaults without inheriting a local .env.
+DEFAULTED = frozenset(
+    "SIGNAL_ARCADE_" + name
+    for name in [
+        "DIAGNOSTICS_ENABLED",
+        "LOG_LEVEL",
+        "SOLANA_HTTP",
+        "SOLANA_WS",
+        "JUPITER_BASE",
+        "JUPITER_API_KEY",
+        "OLLAMA_MODEL",
+        "DECISION_COOLDOWN_SECONDS",
+        "STALE_MARKET_SECONDS",
+        "ENTRY_LATENCY_MS",
+        "EXIT_LATENCY_MS",
+        "NETWORK_FEE_LAMPORTS",
+        "PRIORITY_FEE_LAMPORTS",
+        "PUMP_FEE_BPS",
+        "CANDIDATE_WINDOW_MINUTES",
+        "RAW_TRADE_RETENTION_HOURS",
+        "EQUITY_SAMPLE_SECONDS",
+        "POSITION_MARK_STALE_SECONDS",
+        "EVENT_QUEUE_MAX",
+        "EVENT_BATCH_SIZE",
+        "EVENT_BATCH_WAIT_MS",
+        "LEARNING_RESERVE_REFRESH_ENABLED",
+        "LEARNING_RESERVE_REFRESH_INTERVAL_SECONDS",
+        "LEARNING_RESERVE_REFRESH_BATCH_SIZE",
+    ]
+)
+DEFAULT_LINE = re.compile(r"^      (SIGNAL_ARCADE_\w+): \$\{\1:-([^}\n]*)\}\n", re.M)
+
+
+def omitted_defaults(root=Path(".")):
+    yaml = (root / "compose.image.yaml").read_text()
+    pairs = [(key, value) for key, value in DEFAULT_LINE.findall(yaml) if key in DEFAULTED]
+    require(
+        len(pairs) == len(DEFAULTED) and dict(pairs).keys() == DEFAULTED,
+        "Review missing, duplicate or changed application defaults",
+    )
+    return dict(pairs)
+
+
 def stack(version, root=Path(".")):
     numeric(version)
     yaml = (root / "compose.image.yaml").read_text()
@@ -36,16 +80,22 @@ def stack(version, root=Path(".")):
     ):
         require(yaml.count(old) == 1, f"Review Compose default {old}")
         yaml = yaml.replace(old, new)
-    return yaml
+    defaults = omitted_defaults(root)
+    yaml = DEFAULT_LINE.sub(lambda m: "" if m[1] in defaults else m[0], yaml)
+    return re.sub(r"\A(?:#[^\n]*\n)+", "", yaml)
+
+
+def check_example(text, version, root=Path(".")):
+    require(
+        re.findall(FENCE, text, re.M | re.S) == [stack(version, root)],
+        "Incomplete or changed stack",
+    )
 
 
 def validate(text, version, root=Path(".")):
     check_limits(SHORT, text)
     require(re.findall(HEADER, text, re.M) == [version], "Wrong overview version")
-    require(
-        re.findall(FENCE, text, re.M | re.S) == [stack(version, root)],
-        "Incomplete or changed stack",
-    )
+    check_example(text, version, root)
     refs = re.findall(rf"/(?:tag|tree|blob)/v({STABLE})(?=[/)])", text)
     require(
         set(refs) == {version}
@@ -59,7 +109,9 @@ def validate(text, version, root=Path(".")):
 def prepare(root=Path(".")):
     """Use published prose and links as the template. Change only release-specific sections."""
     version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
-    current = installation((root / "README.md").read_text())
+    readme = (root / "README.md").read_text()
+    current = installation(readme)
+    check_example(readme, current, root)
     text = (root / "DOCKERHUB.md").read_text()
     validate(text, current, root)
     if current != version:
@@ -152,7 +204,13 @@ def check_compose(text, version):
         SIGNAL_ARCADE_HOST_IP="127.0.0.1",
         SIGNAL_ARCADE_DEMO_MODE="true",
     )
+    check_example(text, version)
     actual = config(re.findall(FENCE, text, re.M | re.S)[0])
+    # Account for exactly the reviewed omissions, leaving the full normalized
+    # service definitions (including both sets of runtime protections) comparable.
+    environment = expected["services"]["signal-arcade"]["environment"]
+    for key, value in omitted_defaults().items():
+        require(environment.pop(key, None) == value, f"Unexpected Compose default for {key}")
     require(actual == expected, "Rendered Compose configuration changed")
 
 
@@ -174,7 +232,10 @@ def main():
     args = parser.parse_args()
     version, text = prepare()
     if args.compose:
-        check_compose(Path("DOCKERHUB.md").read_text(), installation(Path("README.md").read_text()))
+        readme = Path("README.md").read_text()
+        current = installation(readme)
+        check_compose(readme, current)
+        check_compose(Path("DOCKERHUB.md").read_text(), current)
         check_compose(text, version)
     if args.check_installation:
         check_installation(version, installation(Path("README.md").read_text()))
