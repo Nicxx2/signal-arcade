@@ -109,7 +109,7 @@ setting. It rejects unsupported records rather than granting authority from them
 old proof to make it load. An image predating this feature cannot safely interpret versioned
 coverage proof, even if the setting has since returned to 70%. For that rollback, preserve the
 current data separately and restore the matching pre-feature data and image together; restoring
-an older backup loses newer evidence from the active app. See the [upgrade and rollback notes](../README.md#updating).
+an older backup loses newer evidence from the active app. See the [upgrade and rollback notes](../README.md#updates-and-recovery).
 
 ## What becomes a lesson
 

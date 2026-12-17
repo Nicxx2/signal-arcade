@@ -14,7 +14,7 @@ current checkout. Use a fresh virtual environment, a frozen pnpm lockfile and a 
 Record Python package versions when comparing environments. Python transitive dependencies
 can still change between installs.
 
-Run the complete [README verification](../README.md#-verification) and the additional
+Run the complete [README verification](../README.md#build-and-contribute) and the additional
 [CI checks](../.github/workflows/ci.yml) for production dependencies and packaging.
 Record failures and warnings before retrying. For timing investigations, record the
 parameter IDs and exercise the same cases across clock origins. For example, an elapsed

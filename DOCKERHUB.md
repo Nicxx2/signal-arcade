@@ -1,47 +1,44 @@
 # Signal Arcade
 
-Explore Solana markets with a local paper portfolio. Follow Pump and PumpSwap
-observations through a decision, simulated fills and a season of results.
-**Paper only.** No wallet, private key or real orders. Market coverage depends on
-available data. Simulated results cannot predict profitability.
+**Explore Solana markets with a virtual portfolio.** Run the lab on your own machine, see why it passed on a Pump or PumpSwap signal and follow simulated fills through to the result after fees.
+
+**[Signal Arcade on GitHub](https://github.com/Nicxx2/signal-arcade)** · [Image tags](https://hub.docker.com/r/nicxx2/signal-arcade/tags) · [Install with Compose or Portainer](#quick-start)
+
+**Paper only.** No wallet, signing or real orders. Never enter a seed phrase. Coverage depends on available data. Simulated returns cannot predict profitability.
 
 ## Published release · v1.10.12
 
-This release improves dashboard reconnection, Solana subscription recovery and
-diagnostic recording under pressure. It also simplifies native image builds.
+This release improves dashboard reconnection, recovery from silent Solana subscriptions and the recording of learning events under pressure.
 
-[Release notes](https://github.com/Nicxx2/signal-arcade/releases/tag/v1.10.12) ·
-[Source](https://github.com/Nicxx2/signal-arcade) ·
-[Documentation](https://github.com/Nicxx2/signal-arcade/tree/v1.10.12/docs)
+[Release notes](https://github.com/Nicxx2/signal-arcade/releases/tag/v1.10.12) · [Documentation](https://github.com/Nicxx2/signal-arcade/tree/v1.10.12/docs)
 
-## What you can explore
+![Arena showing synthetic equity and a warning that one holding lacks a current exit quote](https://raw.githubusercontent.com/Nicxx2/signal-arcade/main/docs/screenshots/demo-v1.11.0/arena.png)
 
-- **Arena and Decisions** show market activity, entry filters and simulated positions.
-- **Learning Lab** tracks forward evidence for Entry, Manipulation, Sizing and Exit.
-  Qualified Champions can assist permitted decisions. Baseline remains the fallback.
-- **Results** tracks paper seasons, drawdowns and receipts. Check participation and
-  absolute results after costs before interpreting any advantage over Baseline.
+*Interface preview from a synthetic v1.11.0 demo. Screens can differ from the installed version. Here a missing exit quote reduces executable equity even though the position is still open.*
 
 ## Quick start
 
-Use Docker Engine with Compose v2 or a Portainer Docker Standalone stack on Linux
-AMD64 or ARM64. Allow space for persistent data, backups and any optional models.
-The example binds to loopback on port 8765 and starts with synthetic data.
-Keep dashboard access private. Use a protected HTTPS endpoint for remote access.
+Use **Docker Engine with Compose v2** or a **Portainer Docker Standalone** stack on Linux AMD64 or ARM64. Allow space for persistent data, backups and optional models. The example uses synthetic data and a loopback-only dashboard. Start without an RPC key or an AI model.
 
-1. Save the whole block as `compose.yaml` in a new directory or paste it into the
-   Portainer stack editor. Keep the same stack name for future updates.
-2. Set **SIGNAL_ARCADE_ADMIN_PASSWORD** to a long, unique password using a private
-   environment file or the stack environment. This is the only required variable.
-   Protect the file and rendered configuration. Keep secrets out of the YAML.
-3. For Compose, run `docker compose config --quiet` and `docker compose up -d`.
-   In Portainer, deploy the stack after reviewing its environment and port binding.
-4. Open **http://localhost:8765** on the host. Enter any username and your password.
-   Choose a virtual bankroll and risk profile, then start the paper engine.
+**Only `SIGNAL_ARCADE_ADMIN_PASSWORD` is required.** Use a long, unique password. Keep it private and out of the YAML. If you're updating an existing installation, see [Update and recover](#update-and-recover) first.
+
+**Docker Compose**
+
+1. In a new private folder, save the full YAML below as `compose.yaml`.
+2. Beside it, create a private `.env` with one line, `SIGNAL_ARCADE_ADMIN_PASSWORD='replace-with-a-long-random-password'`. Replace the placeholder. Keep the quotes.
+3. Run `docker compose config --quiet`, then `docker compose up -d`. Check `docker compose ps`. To skip the AI companion, start with `docker compose up -d signal-arcade` instead.
+
+**Portainer**
+
+1. Select **Stacks → Add stack → Web editor** and name the stack `signal-arcade`.
+2. Paste all of the YAML, including both volume declarations. Under **Environment variables**, add `SIGNAL_ARCADE_ADMIN_PASSWORD` with the password itself, without quotes.
+3. Select **Deploy the stack**. Keep the stack name and mounts for upgrades.
+
+[Optional settings and examples on GitHub](https://github.com/Nicxx2/signal-arcade#optional-settings) · [Phone access](https://github.com/Nicxx2/signal-arcade#start-your-first-season)
+
+### Complete Compose file
 
 ```yaml
-# Image-only stack for Docker Hub, Portainer, Unraid, or another home server.
-# After the image is published, only SIGNAL_ARCADE_ADMIN_PASSWORD is required.
 services:
   signal-arcade:
     image: ${SIGNAL_ARCADE_IMAGE:-nicxx2/signal-arcade:1.10.12}
@@ -52,32 +49,8 @@ services:
     environment:
       SIGNAL_ARCADE_ADMIN_PASSWORD: ${SIGNAL_ARCADE_ADMIN_PASSWORD:?Set a long admin password in the stack environment}
       SIGNAL_ARCADE_DEMO_MODE: ${SIGNAL_ARCADE_DEMO_MODE:-true}
-      SIGNAL_ARCADE_DIAGNOSTICS_ENABLED: ${SIGNAL_ARCADE_DIAGNOSTICS_ENABLED:-true}
-      SIGNAL_ARCADE_LOG_LEVEL: ${SIGNAL_ARCADE_LOG_LEVEL:-INFO}
-      SIGNAL_ARCADE_SOLANA_HTTP: ${SIGNAL_ARCADE_SOLANA_HTTP:-https://api.mainnet-beta.solana.com}
-      SIGNAL_ARCADE_SOLANA_WS: ${SIGNAL_ARCADE_SOLANA_WS:-wss://api.mainnet-beta.solana.com}
-      SIGNAL_ARCADE_JUPITER_BASE: ${SIGNAL_ARCADE_JUPITER_BASE:-https://api.jup.ag}
-      SIGNAL_ARCADE_JUPITER_API_KEY: ${SIGNAL_ARCADE_JUPITER_API_KEY:-}
       SIGNAL_ARCADE_OLLAMA_URL: ${SIGNAL_ARCADE_OLLAMA_URL:-http://ollama:11434}
-      SIGNAL_ARCADE_OLLAMA_MODEL: ${SIGNAL_ARCADE_OLLAMA_MODEL:-qwen3.5:2b}
       SIGNAL_ARCADE_OLLAMA_ACCELERATOR: ${SIGNAL_ARCADE_OLLAMA_ACCELERATOR:-cpu}
-      SIGNAL_ARCADE_DECISION_COOLDOWN_SECONDS: ${SIGNAL_ARCADE_DECISION_COOLDOWN_SECONDS:-5}
-      SIGNAL_ARCADE_STALE_MARKET_SECONDS: ${SIGNAL_ARCADE_STALE_MARKET_SECONDS:-20}
-      SIGNAL_ARCADE_ENTRY_LATENCY_MS: ${SIGNAL_ARCADE_ENTRY_LATENCY_MS:-850}
-      SIGNAL_ARCADE_EXIT_LATENCY_MS: ${SIGNAL_ARCADE_EXIT_LATENCY_MS:-1100}
-      SIGNAL_ARCADE_NETWORK_FEE_LAMPORTS: ${SIGNAL_ARCADE_NETWORK_FEE_LAMPORTS:-5000}
-      SIGNAL_ARCADE_PRIORITY_FEE_LAMPORTS: ${SIGNAL_ARCADE_PRIORITY_FEE_LAMPORTS:-25000}
-      SIGNAL_ARCADE_PUMP_FEE_BPS: ${SIGNAL_ARCADE_PUMP_FEE_BPS:-125}
-      SIGNAL_ARCADE_CANDIDATE_WINDOW_MINUTES: ${SIGNAL_ARCADE_CANDIDATE_WINDOW_MINUTES:-30}
-      SIGNAL_ARCADE_RAW_TRADE_RETENTION_HOURS: ${SIGNAL_ARCADE_RAW_TRADE_RETENTION_HOURS:-6}
-      SIGNAL_ARCADE_EQUITY_SAMPLE_SECONDS: ${SIGNAL_ARCADE_EQUITY_SAMPLE_SECONDS:-5}
-      SIGNAL_ARCADE_POSITION_MARK_STALE_SECONDS: ${SIGNAL_ARCADE_POSITION_MARK_STALE_SECONDS:-90}
-      SIGNAL_ARCADE_EVENT_QUEUE_MAX: ${SIGNAL_ARCADE_EVENT_QUEUE_MAX:-10000}
-      SIGNAL_ARCADE_EVENT_BATCH_SIZE: ${SIGNAL_ARCADE_EVENT_BATCH_SIZE:-250}
-      SIGNAL_ARCADE_EVENT_BATCH_WAIT_MS: ${SIGNAL_ARCADE_EVENT_BATCH_WAIT_MS:-25}
-      SIGNAL_ARCADE_LEARNING_RESERVE_REFRESH_ENABLED: ${SIGNAL_ARCADE_LEARNING_RESERVE_REFRESH_ENABLED:-false}
-      SIGNAL_ARCADE_LEARNING_RESERVE_REFRESH_INTERVAL_SECONDS: ${SIGNAL_ARCADE_LEARNING_RESERVE_REFRESH_INTERVAL_SECONDS:-10}
-      SIGNAL_ARCADE_LEARNING_RESERVE_REFRESH_BATCH_SIZE: ${SIGNAL_ARCADE_LEARNING_RESERVE_REFRESH_BATCH_SIZE:-20}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -138,26 +111,54 @@ volumes:
   signal-arcade-models:
 ```
 
-## Options and storage
+### Open the dashboard
 
-- For a smaller installation, use `docker compose up -d signal-arcade` to skip
-  Ollama. The companion exposes no host port. Local AI is optional and requires a
-  separate model download. See [local AI](https://github.com/Nicxx2/signal-arcade/blob/v1.10.12/README.md).
-- Keep `signal-arcade-data` mounted at `/data` and `signal-arcade-models` at
-  `/root/.ollama`. Check free space and back up both. Never remove the volumes
-  when refreshing a stack.
-- Use Settings to switch from the demo to paper trading on market observations.
-  Review [configuration](https://github.com/Nicxx2/signal-arcade/blob/v1.10.12/README.md)
-  before changing network exposure, providers or storage.
+On the Docker host, open [localhost:8765](http://localhost:8765). Use any username and your configured password. On a phone, `localhost` points to the phone. For remote access, use a private HTTPS endpoint that can reach the loopback binding and forward WebSockets. Keep the dashboard and AI service off the public internet.
+
+In **Arena**, select a virtual bankroll and risk profile, choose **Create paper bankroll**, then **Start**. Review **Decisions** even when the lab makes no trades. Market observations and execution permission are separate.
+
+## A tour of the lab
+
+**Decisions** · A high score can still fail a safety check. Open **Details** to see what the engine knew when it passed.
+
+![Decision Journal showing a synthetic signal blocked by an integrity check](https://raw.githubusercontent.com/Nicxx2/signal-arcade/main/docs/screenshots/demo-v1.11.0/decisions.png)
+
+**Learning Lab and Champions** · Follow Entry, Manipulation, Sizing and Exit separately. A trained Challenger must earn support. Baseline covers decisions where support is unavailable. The optional AI Coach can research ideas and cannot place orders.
+
+![Synthetic Learning Lab showing Baseline in control, Challenger collecting and the AI Coach off](https://raw.githubusercontent.com/Nicxx2/signal-arcade/main/docs/screenshots/demo-v1.11.0/learning.png)
+
+**Champion Arena** · Inspect a matchup and see when comparison is paused.
+
+![Champion Arena with the project's synthetic test matchup paused in Demo](https://raw.githubusercontent.com/Nicxx2/signal-arcade/main/docs/screenshots/demo-v1.11.0/champions.png)
+
+*The Champion Arena example uses a synthetic UI test fixture. It shows a paused comparison. No performance claim is implied.*
+
+**Replay and Results** · Review a fill's simulated costs, latency and price impact, then compare seasons with matching settings. A smaller loss than Baseline is still a loss.
+
+![Replay showing a synthetic buy with fees included in the net cash movement](https://raw.githubusercontent.com/Nicxx2/signal-arcade/main/docs/screenshots/demo-v1.11.0/replay.png)
+
+**Season review** · An unavailable exit mark can reduce executable equity without closing the trade. Compare cash, inventory and costs in the season breakdown.
+
+![Synthetic season scorecard with equity, charges and drawdown expanded](https://raw.githubusercontent.com/Nicxx2/signal-arcade/main/docs/screenshots/demo-v1.11.0/seasons.png)
+
+## Storage and options
+
+- Keep `signal-arcade-data` mounted at `/data` for the account, receipts, learning and diagnostic history. Monitor free space. Retained evidence can grow.
+- Ollama uses `signal-arcade-models` at `/root/.ollama`. Its port stays internal. Models are optional and downloaded separately in **Settings → Local AI models**.
+- **Settings → Market source** can switch to public Solana observations. Trading stays simulated. Demo outcomes cannot qualify live-paper models. [Provider and configuration guide](https://github.com/Nicxx2/signal-arcade/blob/v1.10.12/README.md)
+- Keep diagnostic exports private. A separate restricted reader requires a compatible build and explicit configuration. The example leaves it disabled.
+
+![Diagnostics history showing the synthetic recording status and retained intervals](https://raw.githubusercontent.com/Nicxx2/signal-arcade/main/docs/screenshots/demo-v1.11.0/diagnostics.png)
+
+**Customising the compact stack** · For an optional app setting, [add its mapping](https://github.com/Nicxx2/signal-arcade#adding-an-override) before setting the value in Portainer or `.env`. Numbered images keep upgrades predictable. You can opt into `SIGNAL_ARCADE_IMAGE=nicxx2/signal-arcade:latest`, which can change the version on recreation.
+
+[Image and network](https://github.com/Nicxx2/signal-arcade#image-and-network) · [Providers and AI](https://github.com/Nicxx2/signal-arcade#providers-and-local-ai) · [Storage](https://github.com/Nicxx2/signal-arcade#storage-and-diagnostics) · [Paper settings](https://github.com/Nicxx2/signal-arcade#paper-execution-and-processing)
 
 ## Update and recover
 
-Prepare for maintenance in Settings. Wait for Ready, then stop the stack. Preparation
-cancels unfilled orders. Record the current image digest and settings. Take a consistent
-backup of the entire stopped data volume, including SQLite side files and diagnostics.
-Verify a restored copy separately. Preserve model storage and private overrides.
+1. Record your image tag and digest, configuration, season and balances. In **Settings → Maintenance & updates**, prepare for upgrade and wait for **Ready**. Preparation cancels unfilled orders.
+2. Stop the stack. Back up both complete volumes, including database side files, and the private configuration. Verify a separate restored copy before proceeding.
+3. Select a verified **numbered** image with `SIGNAL_ARCADE_IMAGE`. Pull and recreate in the same Compose project or update the existing Portainer stack. Keep both mounts. Check health, balances, positions, receipts and learning before resuming.
+4. To roll back, stop the new build and restore the matching earlier image, configuration and pre-upgrade volumes together. Never delete volumes during an update.
 
-Select a verified numeric image, pull and recreate the service in the same project.
-Check health, cash, positions, receipt history and learning before resuming.
-For rollback, stop the new build and restore the matching pre-upgrade backup with
-its original image. See [upgrade guidance](https://github.com/Nicxx2/signal-arcade/blob/v1.10.12/README.md).
+[Full installation and recovery guidance](https://github.com/Nicxx2/signal-arcade/blob/v1.10.12/README.md) · [Project on GitHub](https://github.com/Nicxx2/signal-arcade)

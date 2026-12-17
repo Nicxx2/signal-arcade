@@ -4,6 +4,9 @@ import copy
 import gzip
 import io
 import json
+import os
+import re
+import shutil
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -400,6 +403,82 @@ def test_dating_release_does_not_move_installation_pin(tmp_path):
     readme.write_text(readme.read_text().replace(prior, VERSION))
     with pytest.raises(ValueError):
         release.notes(VERSION, tmp_path, published=prior)
+
+
+def test_compact_installations_use_only_equivalent_application_defaults(monkeypatch):
+    from signal_arcade.config import Settings
+
+    # Ignore the developer's environment and .env. Compare with real typed defaults.
+    for key in list(os.environ):
+        if key.upper().startswith("SIGNAL_ARCADE_"):
+            monkeypatch.delenv(key)
+    settings = Settings(_env_file=None)
+    readme = Path("README.md").read_text()
+    version = release.installation(readme)
+    compact = overview.stack(version)
+    for document in (readme, Path("DOCKERHUB.md").read_text()):
+        assert re.findall(overview.FENCE, document, re.M | re.S) == [compact]
+    assert compact.count(":?") == 1
+    assert "SIGNAL_ARCADE_ADMIN_PASSWORD:?" in compact
+    assert "SIGNAL_ARCADE_DEMO_MODE:-true" in compact
+    assert "HOST_IP:-127.0.0.1" in compact
+    assert "OLLAMA_URL:-http://ollama:11434" in compact
+    assert "OLLAMA_ACCELERATOR:-cpu" in compact
+    assert "read_only: true" in compact and "healthcheck:" in compact
+    assert "cap_drop:" in compact and "no-new-privileges:true" in compact
+
+    for key, raw in overview.omitted_defaults().items():
+        assert key not in compact
+        value = getattr(settings, key.removeprefix("SIGNAL_ARCADE_").lower())
+        if key == "SIGNAL_ARCADE_JUPITER_API_KEY":
+            # The provider treats both an empty key and None as unconfigured.
+            assert raw == "" and value is None
+        elif isinstance(value, bool):
+            assert raw == str(value).lower()
+        else:
+            assert raw == str(value)
+
+
+@pytest.mark.parametrize("filename", ["README.md", "DOCKERHUB.md"])
+def test_compact_examples_reject_drift(tmp_path, filename):
+    for name in (
+        "README.md",
+        "DOCKERHUB.md",
+        "compose.image.yaml",
+        "CHANGELOG.md",
+        "pyproject.toml",
+    ):
+        shutil.copyfile(name, tmp_path / name)
+    overview.prepare(tmp_path)
+    path = tmp_path / filename
+    original = path.read_text()
+    for before, after in (
+        ("HOST_IP:-127.0.0.1", "HOST_IP:-0.0.0.0"),
+        ("read_only: true", "read_only: false"),
+        ("ADMIN_PASSWORD:?", "ADMIN_PASSWORD:-"),
+        ("- ALL", "- NET_ADMIN"),
+        ("signal-arcade-data}:/data", "other}:/data"),
+        ("DEMO_MODE:-true", "DEMO_MODE:-false"),
+        ("unless-stopped", "no"),
+        ("ollama", "different-service"),
+        ("max-size:", "wrong-size:"),
+        ("healthcheck:", "other:"),
+        ("SIGNAL_ARCADE_IMAGE:-nicxx2/signal-arcade:", "SIGNAL_ARCADE_IMAGE:-unknown:"),
+    ):
+        altered = original.replace(before, after)
+        assert altered != original
+        path.write_text(altered)
+        with pytest.raises(ValueError):
+            overview.prepare(tmp_path)
+
+
+def test_compact_omissions_reject_changed_mappings(tmp_path):
+    source = Path("compose.image.yaml").read_text()
+    line = next(line for line in source.splitlines() if "SIGNAL_ARCADE_LOG_LEVEL:" in line)
+    for replacement in ("", line + "\n" + line, line.replace("LEVEL:-", "LEVEL_TYPO:-")):
+        (tmp_path / "compose.image.yaml").write_text(source.replace(line, replacement))
+        with pytest.raises(ValueError, match="application defaults"):
+            overview.stack(VERSION, tmp_path)
 
 
 def test_overview_integrity_and_boundaries(tmp_path):

@@ -78,12 +78,19 @@ before use. Keep tag creation manual where required.
 
 ## Publishing the overview and installation pins
 
-The [Docker Hub overview](../DOCKERHUB.md) describes the published image.
-`python -m scripts.release_overview --compose` checks the current and proposed
-overviews against [the image stack](../compose.image.yaml) with only three default
-overrides for the numeric image, loopback and demo mode. Edit shared installation
-prose there in the overview. The new release summary comes from the opening
-paragraph in the changelog. Keep its references valid for the release tag.
+The [README](../README.md#complete-compose-file) and [Docker Hub overview](../DOCKERHUB.md)
+share one compact installation example. Run `python -m scripts.release_overview --compose`
+to check both documents and the proposed release overview against the
+[image stack](../compose.image.yaml). It pins the published image, loopback and demo mode.
+Only explicitly reviewed mappings can fall back to built-in application defaults.
+The backend tests compare those defaults with the actual Settings class in a clean
+environment. Run `python -m pytest tests/test_release_automation.py tests/test_version.py`
+as well. Review any default change against **both** the installed and proposed images.
+
+Keep one complete YAML block in each document. Use text blocks for optional fragments.
+Check the screenshot URLs and GitHub section links after merging and before updating
+Docker Hub. Keep version-specific image folders outside the generator's `/v<version>`
+link substitution. The release summary comes from the first changelog paragraph.
 
 1. Review the **overview** artifact from the exact tag run. It contains the full
    Markdown, short description, version and source SHA, and SHA-256 manifest.
@@ -105,7 +112,7 @@ paragraph in the changelog. Keep its references valid for the release tag.
    their exact UTF-8 contents as `short.txt` and `DOCKERHUB.md` in a fresh directory
    and repeat the check using that directory. Investigate any difference.
 4. In a separate reviewed documentation PR, advance the README published sentence,
-   environment example and YAML pin together and copy the verified overview.
+   environment example, resolved image line and full Compose pin together. Copy the verified overview.
    CI checks a pin equal to the dated source against public release and registry
    evidence. Preserve the immutable release commit and tags. If metadata fails,
    repeat only this procedure from the tag. Regenerate an expired artifact using
