@@ -21,7 +21,7 @@
 
 ## Quick start
 
-This guide installs the published **v1.10.12** image. Use Docker Engine with Compose v2 or Portainer on Docker Standalone, on Linux AMD64 or ARM64. Allow space for persistent data, backups and any models you choose to download.
+This guide installs the published **v1.11.0** image. Use Docker Engine with Compose v2 or Portainer on Docker Standalone, on Linux AMD64 or ARM64. Allow space for persistent data, backups and any models you choose to download.
 
 **Set just one variable, `SIGNAL_ARCADE_ADMIN_PASSWORD`.** This stack starts on synthetic data, listens on the Docker host's loopback interface and includes an optional Ollama service. No RPC key, model download or wallet is needed.
 
@@ -62,7 +62,7 @@ To start only the paper lab, use `docker compose up -d signal-arcade` instead of
 ```yaml
 services:
   signal-arcade:
-    image: ${SIGNAL_ARCADE_IMAGE:-nicxx2/signal-arcade:1.10.12}
+    image: ${SIGNAL_ARCADE_IMAGE:-nicxx2/signal-arcade:1.11.0}
     pull_policy: always
     restart: unless-stopped
     stop_grace_period: 45s
@@ -319,13 +319,13 @@ Validate with `docker compose config --quiet`. Apply changes during [planned mai
 The stack already reads these variables. To keep the current image explicit in `.env`, use the line below. Portainer accepts the same name and value as separate fields.
 
 ```dotenv
-SIGNAL_ARCADE_IMAGE=nicxx2/signal-arcade:1.10.12
+SIGNAL_ARCADE_IMAGE=nicxx2/signal-arcade:1.11.0
 ```
 
 The application service then resolves to this image line.
 
 ```text
-image: nicxx2/signal-arcade:1.10.12
+image: nicxx2/signal-arcade:1.11.0
 ```
 
 **Prefer the newest verified build?** You can opt into `SIGNAL_ARCADE_IMAGE=nicxx2/signal-arcade:latest`. The moving tag and `pull_policy: always` can bring in a different build when you recreate the stack. For controlled upgrades, choose a published numbered image and record its digest before updating.
