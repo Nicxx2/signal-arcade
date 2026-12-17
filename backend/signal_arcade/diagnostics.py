@@ -814,7 +814,7 @@ class DiagnosticsRecorder:
             "publication_backlog": {
                 "groups": len(self.publications),
                 "events": self.pending_publication_events,
-                "oldest_age_seconds": max(0, time.monotonic() - self.publications[0][0])
+                "oldest_age_seconds": round(max(0, time.monotonic() - self.publications[0][0]), 6)
                 if self.publications
                 else 0,
                 "capacity_groups": MAX_PUBLICATIONS_PENDING,
